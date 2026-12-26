@@ -1,0 +1,268 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { getAntigravityAppDataDir } from './dataDir.mjs';
+
+export const ELEVATED_EXIT_CODES = Object.freeze({
+  0: 'OK',
+  1201: 'CANCELLED',
+  1202: 'PREFLIGHT_FAILED',
+  1203: 'INVALID_REQUEST',
+  1204: 'RUNNER_UNAVAILABLE',
+  1205: 'EXECUTION_FAILED',
+  1206: 'TIMEOUT',
+  1207: 'BROKER_BUSY',
+  1460: 'UAC_TIMEOUT',
+});
+
+const PARAM_KEY_RE = /^[A-Za-z0-9]+$/;
+const ARRAY_PARAM_KEY_RE = /^-([A-Za-z0-9]+)$/;
+const COLON_INJECTION_RE = /^-.*:/;
+const CALLER_PLUGIN_RE = /^[a-z0-9-]+$/;
+
+export function encodeProvisionerWireArgs(paramsOrArray, { knownSwitches = null } = {}) {
+  if (Array.isArray(paramsOrArray)) {
+    const switchSet = knownSwitches instanceof Set ? knownSwitches : new Set(knownSwitches || []);
+    const encoded = [];
+    for (let i = 0; i < paramsOrArray.length; i += 1) {
+      const rawToken = String(paramsOrArray[i] ?? '');
+      const keyMatch = rawToken.match(ARRAY_PARAM_KEY_RE);
+      if (!keyMatch) {
+        throw new Error(`Invalid provisioner parameter token '${rawToken}'.`);
+      }
+      const key = keyMatch[1];
+      if (switchSet.has(key)) {
+        encoded.push(`-${key}=true`);
+        continue;
+      }
+      if (i + 1 >= paramsOrArray.length || paramsOrArray[i + 1] === undefined || paramsOrArray[i + 1] === null) {
+        throw new Error(`Missing value for provisioner parameter '-${key}'.`);
+      }
+      const val = String(paramsOrArray[i + 1]);
+      i += 1;
+      if (COLON_INJECTION_RE.test(val)) {
+        throw new Error(`Disallowed colon-prefixed value for '-${key}': '${val}'.`);
+      }
+      encoded.push(`-${key}`, val);
+    }
+    return encoded;
+  }
+
+  if (!paramsOrArray || typeof paramsOrArray !== 'object') {
+    throw new Error('Provisioner parameters must be a plain object or token array.');
+  }
+
+  const encoded = [];
+  for (const [key, rawVal] of Object.entries(paramsOrArray)) {
+    if (!PARAM_KEY_RE.test(key)) {
+      throw new Error(`Invalid provisioner parameter key '${key}'.`);
+    }
+    if (rawVal === undefined || rawVal === null || rawVal === false) {
+      continue;
+    }
+    if (rawVal === true) {
+      encoded.push(`-${key}=true`);
+      continue;
+    }
+    const val = String(rawVal);
+    if (COLON_INJECTION_RE.test(val)) {
+      throw new Error(`Disallowed colon-prefixed value for '-${key}': '${val}'.`);
+    }
+    encoded.push(`-${key}`, val);
+  }
+  return encoded;
+}
+
+function stripBom(text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function defaultResolveElevatedDataDir() {
+  return path.join(getAntigravityAppDataDir(), 'sidecar_data', 'elevated-exec', 'broker', 'data');
+}
+
+export function createElevatedIpcClient({
+  dataDirResolver = defaultResolveElevatedDataDir,
+  callerPlugin = '',
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (callerPlugin && !CALLER_PLUGIN_RE.test(callerPlugin)) {
+    throw new Error(`Invalid callerPlugin '${callerPlugin}': must match ^[a-z0-9-]+$.`);
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('A fetch implementation is required for createElevatedIpcClient.');
+  }
+
+  function resolveBrokerDir() {
+    const dir = typeof dataDirResolver === 'function' ? dataDirResolver() : defaultResolveElevatedDataDir();
+    if (!dir || typeof dir !== 'string') {
+      throw new Error('Failed to resolve elevated-exec broker data directory.');
+    }
+    return path.resolve(dir);
+  }
+
+  function readRuntime() {
+    const runtimePath = path.join(resolveBrokerDir(), 'runtime.json');
+    if (!fs.existsSync(runtimePath)) {
+      const err = new Error('Elevated Execution broker runtime.json is missing.');
+      err.exitCode = 1203;
+      err.code = 1203;
+      throw err;
+    }
+    let rt;
+    try {
+      rt = JSON.parse(stripBom(fs.readFileSync(runtimePath, 'utf8')));
+    } catch (parseErr) {
+      const err = new Error(`Invalid elevated-exec runtime.json: ${parseErr.message}`);
+      err.exitCode = 1203;
+      err.code = 1203;
+      throw err;
+    }
+    const port = Number(rt?.port || 0);
+    const token = typeof rt?.token === 'string' ? rt.token.trim() : '';
+    const pid = Number(rt?.pid || 0);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+      const err = new Error('Elevated Execution broker runtime.json does not contain a valid port/token.');
+      err.exitCode = 1203;
+      err.code = 1203;
+      throw err;
+    }
+    return { port, token, pid, runtimePath };
+  }
+
+  async function request({
+    mode = 'ScriptText',
+    script,
+    args = [],
+    workDir,
+    reason,
+    encoding = 'auto',
+    normalWindow = false,
+    targetMeta = null,
+    sourceMeta = null,
+    onEvent = null,
+  } = {}) {
+    const rt = readRuntime();
+    const url = `http://127.0.0.1:${rt.port}/ipc/requests`;
+    const body = {
+      protocolVersion: 1,
+      ...(callerPlugin ? { callerPlugin } : {}),
+      mode,
+      reason,
+      script,
+      args: Array.isArray(args) ? args : [],
+      workDir,
+      encoding,
+      normalWindow: Boolean(normalWindow),
+      targetMeta,
+      sourceMeta,
+    };
+
+    const resp = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${rt.token}`,
+        'Content-Type': 'application/json; charset=utf-8',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!resp.ok) {
+      let errJson = null;
+      try {
+        errJson = await resp.json();
+      } catch {}
+      const err = new Error(
+        errJson?.message || errJson?.error || `elevated-exec returned HTTP ${resp.status}`
+      );
+      err.httpStatus = resp.status;
+      err.outcome = errJson?.outcome || null;
+      err.exitCode = errJson?.exitCode ?? null;
+      throw err;
+    }
+
+    const stdoutLines = [];
+    const stderrLines = [];
+    let finalOutcome = null;
+    let currentEvent = 'message';
+    let dataLines = [];
+    const decoder = new StringDecoder('utf8');
+    let lineBuf = '';
+
+    const processLine = (rawLine) => {
+      const line = rawLine.replace(/\r$/, '');
+      if (line === '') {
+        if (dataLines.length > 0) {
+          const payloadStr = dataLines.join('\n');
+          dataLines = [];
+          let payload = null;
+          try {
+            payload = JSON.parse(payloadStr);
+          } catch {
+            payload = { text: payloadStr };
+          }
+          if (typeof onEvent === 'function') {
+            onEvent(currentEvent, payload);
+          }
+          if (currentEvent === 'stdout' && payload?.text != null) {
+            for (const l of String(payload.text).split(/\r?\n/)) {
+              if (l) stdoutLines.push(l);
+            }
+          } else if (currentEvent === 'stderr' && payload?.text != null) {
+            for (const l of String(payload.text).split(/\r?\n/)) {
+              if (l) stderrLines.push(l);
+            }
+          } else if (currentEvent === 'outcome' || (currentEvent === 'done' && !finalOutcome)) {
+            finalOutcome = payload;
+          }
+        }
+        currentEvent = 'message';
+        return;
+      }
+      if (line.startsWith(':')) return;
+      if (line.startsWith('event:')) {
+        currentEvent = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    };
+
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        lineBuf += decoder.write(Buffer.from(value));
+        const parts = lineBuf.split('\n');
+        lineBuf = parts.pop() || '';
+        for (const part of parts) processLine(part);
+      }
+      lineBuf += decoder.end();
+      if (lineBuf) {
+        for (const part of lineBuf.split('\n')) processLine(part);
+      }
+      processLine('');
+    } else {
+      const fullText = await resp.text();
+      for (const part of fullText.split('\n')) processLine(part);
+      processLine('');
+    }
+
+    const exitCode = finalOutcome?.exitCode ?? 0;
+    const outcome = finalOutcome?.outcome || (exitCode === 0 ? 'COMPLETED' : 'FAILED');
+    return {
+      ok: outcome === 'COMPLETED' && exitCode === 0,
+      outcome,
+      exitCode,
+      message: finalOutcome?.message || '',
+      stdoutLines,
+      stderrLines,
+    };
+  }
+
+  return {
+    readRuntime,
+    request,
+  };
+}
