@@ -23,17 +23,6 @@ const NODE_GLOBALS = {
   WebSocket: 'readonly',
 };
 
-const BROWSER_TEST_GLOBALS = {
-  ...NODE_GLOBALS,
-  ...BROWSER_GLOBALS,
-  ClipboardEvent: 'readonly',
-  DataTransfer: 'readonly',
-  Element: 'readonly',
-  HTMLInputElement: 'readonly',
-  HTMLTextAreaElement: 'readonly',
-  getComputedStyle: 'readonly',
-};
-
 const BROWSER_GLOBALS = {
   AbortController: 'readonly',
   AbortSignal: 'readonly',
@@ -66,6 +55,17 @@ const BROWSER_GLOBALS = {
   setInterval: 'readonly',
   setTimeout: 'readonly',
   window: 'readonly',
+};
+
+const BROWSER_TEST_GLOBALS = {
+  ...NODE_GLOBALS,
+  ...BROWSER_GLOBALS,
+  ClipboardEvent: 'readonly',
+  DataTransfer: 'readonly',
+  Element: 'readonly',
+  HTMLInputElement: 'readonly',
+  HTMLTextAreaElement: 'readonly',
+  getComputedStyle: 'readonly',
 };
 
 export const SHARED_RULES = {
