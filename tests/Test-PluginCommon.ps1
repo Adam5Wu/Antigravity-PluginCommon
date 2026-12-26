@@ -209,6 +209,7 @@ try {
         $r2 = & $buildScript -RepoRoot $mockRepo -TagName 'v1.2.3' -OutputDir $out2 -ExtraAssetsScript 'scripts\Extra.ps1'
 
         Assert-Equal $r1.Assets.Count 2 'Should report both zip and extra asset'
+        Assert-Equal $r2.Assets.Count 2 'Second run should report both zip and extra asset'
         $b1 = [System.IO.File]::ReadAllBytes((Join-Path $out1 'demo-plugin-v1.2.3.zip'))
         $b2 = [System.IO.File]::ReadAllBytes((Join-Path $out2 'demo-plugin-v1.2.3.zip'))
         Assert-Equal ([BitConverter]::ToString($b1)) ([BitConverter]::ToString($b2)) 'Zip bytes must be deterministic across runs'
