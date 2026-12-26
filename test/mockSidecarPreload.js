@@ -137,7 +137,7 @@
       if (typeof listener !== 'function') return () => {};
       workspaceListeners.add(listener);
       if (hasInitialWorkspace) {
-        queueMicrotask(() => {
+        Promise.resolve().then(() => {
           if (workspaceListeners.has(listener)) {
             listener([...currentWorkspaceUris]);
           }
