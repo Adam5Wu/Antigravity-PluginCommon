@@ -29,9 +29,10 @@ class TestDataDirParity(unittest.TestCase):
         self.assertEqual(default_app, Path.home() / ".gemini" / "antigravity")
 
         with tempfile.TemporaryDirectory() as tmp:
-            custom_app = str(Path(tmp) / "agy_root")
-            own_override = str(Path(tmp) / "own_data")
-            crb_override = str(Path(tmp) / "crb_data")
+            tmp_root = Path(tmp).resolve()
+            custom_app = str(tmp_root / "agy_root")
+            own_override = str(tmp_root / "own_data")
+            crb_override = str(tmp_root / "crb_data")
 
             self.assertEqual(
                 get_antigravity_app_data_dir(env={"ANTIGRAVITY_APP_DATA_DIR": custom_app}),
