@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+
+import {
+  launchBrowser,
+  resolveChromiumExecutable,
+  runWithFailureArtifacts,
+  shouldFailOnMissingBrowser,
+} from '../test/headlessBrowser.mjs';
+import { Response as MockResponse, SidecarApp as MockSidecarApp } from '../test/mockSidecarSdk.mjs';
+
+async function runSidecarParityCheck(label, SidecarAppCtor, ResponseCtor) {
+  const saved = {
+    ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
+    ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
+  };
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'csrf-test';
+  process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = '0';
+  process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = 'parity-secret';
+
+  const app = new SidecarAppCtor();
+  app.page('/', () => '<!doctype html><html><body>ok</body></html>');
+  app.page('/styles.css', () => new ResponseCtor('body{}', { contentType: 'text/css' }));
+  app.api('/api/echo', (data) => ({ ok: true, echo: data }), 'POST');
+  const server = await app.run();
+  const port = server.address().port;
+
+  try {
+    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(htmlRes.status, 200, `${label}: GET /`);
+    assert.match(await htmlRes.text(), /ok/);
+
+    const preloadRes = await fetch(`http://127.0.0.1:${port}/preload.js`);
+    assert.equal(preloadRes.status, 200, `${label}: GET /preload.js`);
+    assert.match(await preloadRes.text(), /window\.sidecar/);
+
+    const cssRes = await fetch(`http://127.0.0.1:${port}/styles.css`);
+    assert.equal(cssRes.status, 200, `${label}: GET /styles.css`);
+    assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
+
+    const unauthRes = await fetch(`http://127.0.0.1:${port}/api/echo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ x: 1 }),
+    });
+    assert.equal(unauthRes.status, 401, `${label}: POST without token must 401`);
+
+    const wrongMethodRes = await fetch(`http://127.0.0.1:${port}/api/echo`, { method: 'GET' });
+    assert.equal(wrongMethodRes.status, 405, `${label}: GET on POST-only API must 405`);
+
+    const authRes = await fetch(`http://127.0.0.1:${port}/api/echo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': 'parity-secret',
+      },
+      body: JSON.stringify({ x: 42 }),
+    });
+    assert.equal(authRes.status, 200, `${label}: POST with token must 200`);
+    assert.deepEqual(await authRes.json(), { ok: true, echo: { x: 42 } });
+
+    const notFoundRes = await fetch(`http://127.0.0.1:${port}/missing`);
+    assert.equal(notFoundRes.status, 404, `${label}: unknown route must 404`);
+  } finally {
+    await app.close();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('mockSidecarSdk matches host sidecar_sdk HTTP and token contract', async () => {
+  await runSidecarParityCheck('mock', MockSidecarApp, MockResponse);
+
+  const hostLoader = process.env.AGY_HOST_SIDECAR_SDK_LOADER;
+  if (hostLoader) {
+    const hostIndexPath = path.join(path.dirname(new URL(hostLoader).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'index.mjs');
+    if (fs.existsSync(hostIndexPath)) {
+      const hostSdk = await import(pathToFileURL(hostIndexPath).href);
+      await runSidecarParityCheck('host', hostSdk.SidecarApp, hostSdk.Response);
+    }
+  }
+});
+
+test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics, and artifacts', async (t) => {
+  const exe = resolveChromiumExecutable();
+  if (!exe) {
+    if (shouldFailOnMissingBrowser()) {
+      assert.fail('No Chromium executable available in CI.');
+    }
+    t.skip('No local Chromium executable available.');
+    return;
+  }
+
+  const savedEnv = {
+    ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
+    ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
+  };
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'csrf-ui';
+  process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = '0';
+  process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = 'browser-tok';
+
+  const app = new MockSidecarApp();
+  app.page('/', () => new MockResponse(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'">
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <button id="btn-ok" type="button">Run</button>
+  <div id="occluded-wrap" style="position:relative;width:120px;height:40px;margin-top:8px;">
+    <button id="btn-occluded" type="button" style="width:100%;height:100%;">Blocked</button>
+    <div id="overlay" style="position:absolute;inset:0;background:rgba(0,0,0,0.5);"></div>
+  </div>
+  <input id="inp" type="text" value="" />
+  <select id="sel"><option value="a">A</option><option value="b">B</option></select>
+  <input id="chk" type="checkbox" />
+  <div id="out"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>`, { contentType: 'text/html; charset=utf-8' }));
+  app.page('/app.js', () => new MockResponse(`
+const out = document.getElementById('out');
+const state = { clicks: 0, shift: false, wheel: 0, pasted: '' };
+const render = () => { out.textContent = JSON.stringify(state); };
+document.getElementById('btn-ok').addEventListener('click', async (ev) => {
+  state.clicks += 1;
+  state.shift = ev.shiftKey;
+  const res = await window.sidecar.fetch('/api/ping', { method: 'POST', body: JSON.stringify({ n: state.clicks }) });
+  const data = await res.json();
+  state.server = data.n;
+  render();
+});
+document.getElementById('inp').addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  state.wheel += ev.deltaY < 0 ? 1 : -1;
+  render();
+}, { passive: false });
+document.getElementById('inp').addEventListener('paste', (ev) => {
+  state.pasted = ev.clipboardData.getData('text/plain');
+  render();
+});
+window.addEventListener('message', (ev) => {
+  if (ev.data?.type === 'theme-change') {
+    document.documentElement.dataset.themeBg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+  }
+});
+render();
+`, { contentType: 'application/javascript; charset=utf-8' }));
+  app.api('/api/ping', (data) => ({ ok: true, n: data.n }), 'POST');
+
+  const server = await app.run();
+  const port = server.address().port;
+  const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-art-'));
+  let browser;
+  let page;
+
+  try {
+    browser = await launchBrowser({ executablePath: exe, viewport: { width: 420, height: 800 } });
+    page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${port}/?token=browser-tok`);
+    await page.assertNoHorizontalOverflow();
+
+    // Shift+Click hits real button and authenticates POST with X-Sidecar-Token
+    await page.click('#btn-ok', { shift: true });
+    await page.waitFor(() => {
+      const txt = document.getElementById('out')?.textContent || '';
+      return txt.includes('"server":1');
+    }, { message: 'server ping response rendered' });
+    const afterClick = JSON.parse(await page.getText('#out'));
+    assert.equal(afterClick.clicks, 1);
+    assert.equal(afterClick.shift, true);
+    assert.equal(afterClick.server, 1);
+
+    // Hit-test rejects occluded button click
+    await assert.rejects(() => page.click('#btn-occluded'), /occluded/i);
+
+    // Fill, wheel, paste, selectOption, checkbox, and theme-change host message
+    await page.fill('#inp', 'hello');
+    assert.equal(await page.getValue('#inp'), 'hello');
+    await page.wheel('#inp', -120);
+    await page.paste('#inp', '192.168.1.5-20');
+    await page.selectOption('#sel', 'b');
+    assert.equal(await page.getValue('#sel'), 'b');
+    await page.setChecked('#chk', true);
+    assert.equal(await page.evaluate(() => document.getElementById('chk').checked), true);
+    await page.dispatchHostMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '#1e1e1e' } } });
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#1e1e1e');
+
+    const finalState = JSON.parse(await page.getText('#out'));
+    assert.equal(finalState.wheel, 1);
+    assert.equal(finalState.pasted, '192.168.1.5-20');
+
+    await page.assertClean();
+
+    // Verify failure artifact capture writes PNG, HTML, and diag JSON
+    await assert.rejects(
+      () => runWithFailureArtifacts(page, 'sample-failure', async () => {
+        throw new Error('intentional-test-boom');
+      }, { outDir: artifactDir }),
+      /intentional-test-boom/,
+    );
+    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.png')), true);
+    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.html')), true);
+    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.diag.json')), true);
+
+    // Verify CSP violation capture works
+    await page.evaluate(() => {
+      const s = document.createElement('script');
+      s.textContent = 'window.__badInline = 1;';
+      document.head.appendChild(s);
+    });
+    const csp = await page.getCspViolations();
+    assert.ok(csp.length >= 1, 'Expected CSP violation for inline script');
+  } finally {
+    if (page) await page.close();
+    if (browser) await browser.close();
+    await app.close();
+    fs.rmSync(artifactDir, { recursive: true, force: true });
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\TestEnvResolvers.ps1')
 
-$allSuites = @('EncodingAndSyntax', 'PsUnit', 'JsUnit', 'PyUnit', 'Lint')
+$allSuites = @('EncodingAndSyntax', 'PsUnit', 'JsUnit', 'PyUnit', 'BrowserHarness', 'Lint')
 $selectedSuites = if ($Only.Count -gt 0) {
     $normOnly = @($Only | ForEach-Object { $_.Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     foreach ($o in $normOnly) {
@@ -157,6 +157,38 @@ function Invoke-PyUnitSuite {
     return "Python ($pyExe) unit suite passed"
 }
 
+function Invoke-BrowserHarnessSuite {
+    $browserExe = Resolve-ChromiumCommand -Optional
+    if ([string]::IsNullOrWhiteSpace($browserExe)) {
+        if ($CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') {
+            throw 'No Chromium/Chrome/Edge executable found for BrowserHarness in CI.'
+        }
+        return 'SKIP: no local Chromium/Chrome/Edge executable found'
+    }
+    $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+    $testFile = Join-Path $PSScriptRoot 'Test-PluginCommonBrowser.mjs'
+    $savedBrowser = $env:ANTIGRAVITY_TEST_BROWSER
+    $savedHostLoader = $env:AGY_HOST_SIDECAR_SDK_LOADER
+    try {
+        if ([string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_TEST_BROWSER)) {
+            $env:ANTIGRAVITY_TEST_BROWSER = $browserExe
+        }
+        $hostLoader = Resolve-SidecarSdkLoaderUri -Optional
+        if (-not [string]::IsNullOrWhiteSpace($hostLoader) -and -not $CiOnly) {
+            $env:AGY_HOST_SIDECAR_SDK_LOADER = $hostLoader
+        }
+        $ec = Invoke-NativeToolCaptured -FilePath $nodeExe -Arguments @('--test', $testFile)
+    }
+    finally {
+        if ($null -eq $savedBrowser) { Remove-Item Env:\ANTIGRAVITY_TEST_BROWSER -ErrorAction SilentlyContinue } else { $env:ANTIGRAVITY_TEST_BROWSER = $savedBrowser }
+        if ($null -eq $savedHostLoader) { Remove-Item Env:\AGY_HOST_SIDECAR_SDK_LOADER -ErrorAction SilentlyContinue } else { $env:AGY_HOST_SIDECAR_SDK_LOADER = $savedHostLoader }
+    }
+    if ($ec -ne 0) {
+        throw "Test-PluginCommonBrowser.mjs exited with code $ec"
+    }
+    return "Browser harness suite passed ($browserExe)"
+}
+
 function Invoke-LintSuite {
     $ran = New-Object System.Collections.Generic.List[string]
     $skipped = New-Object System.Collections.Generic.List[string]
@@ -186,7 +218,7 @@ function Invoke-LintSuite {
 
     $eslintCmd = Get-Command 'eslint' -ErrorAction SilentlyContinue
     if ($null -ne $eslintCmd) {
-        $ec = Invoke-NodeEslint -ConfigPath (Join-Path $repoRoot 'lint\eslint.config.mjs') -Targets @('js', 'ui', 'tests') -WorkingDirectory $repoRoot
+        $ec = Invoke-NodeEslint -ConfigPath (Join-Path $repoRoot 'lint\eslint.config.mjs') -Targets @('js', 'ui', 'test', 'tests') -WorkingDirectory $repoRoot
         if ($ec -ne 0) {
             throw "eslint exited with code $ec"
         }
@@ -235,6 +267,7 @@ foreach ($suite in $selectedSuites) {
             'PsUnit'            { Invoke-PsUnitSuite }
             'JsUnit'            { Invoke-JsUnitSuite }
             'PyUnit'            { Invoke-PyUnitSuite }
+            'BrowserHarness'    { Invoke-BrowserHarnessSuite }
             'Lint'              { Invoke-LintSuite }
         }
         if ($details -like 'SKIP:*') {

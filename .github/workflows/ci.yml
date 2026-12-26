@@ -60,7 +60,7 @@ jobs:
           npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Failed installing eslint@9" }
           $eslintBin = Join-Path $eslintDir 'node_modules\.bin\eslint.cmd'
-          & $eslintBin --config lint/eslint.config.mjs js ui tests
+          & $eslintBin --config lint/eslint.config.mjs js ui test tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Ruff
@@ -74,7 +74,17 @@ jobs:
 
       - name: Run PluginCommon checks (WinPS 5.1)
         shell: powershell
+        env:
+          AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
         run: |
           $ErrorActionPreference = 'Stop'
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -CiOnly
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload browser UI failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-ui-failure-plugin-common
+          path: ${{ runner.temp }}\browser-ui-artifacts
+          if-no-files-found: ignore

@@ -145,9 +145,19 @@ jobs:
 
       - name: Run programmatic checks (WinPS 5.1 -CiOnly)
         shell: powershell
+        env:
+          AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
         run: |
           $ErrorActionPreference = 'Stop'
           $runner = '${{ inputs.test_runner }}'
           $extra = @('${{ inputs.extra_runner_args }}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -CiOnly @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload browser UI failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-ui-failure-${{ inputs.plugin_id }}
+          path: ${{ runner.temp }}\browser-ui-artifacts
+          if-no-files-found: ignore

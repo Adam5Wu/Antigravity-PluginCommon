@@ -29,3 +29,13 @@ Automated tests must never modify live installed plugins, host SDK files, or sys
 PowerShell source and module scripts must use UTF-8 with BOM, whereas JSON, JavaScript, Python, YAML, TOML, and Markdown files must use UTF-8 without BOM. Repository-level encoding checks exclude `shared` and `dist` so submodule files do not interfere with plugin-specific checks.
 
 Each plugin's verification suite must also validate standalone release packaging by unpacking the versioned plugin zip archive into a clean temporary directory without git or submodules, verifying `SHA256SUMS.txt` digests, running `Register-Plugin.ps1` against an isolated destination root, and asserting that all required runtime files exist with zero stale files or Python bytecode caches left behind.
+
+## Headless Browser UI Testing
+
+Each plugin includes a `BrowserUi` sub-suite powered by the shared zero-dependency Chrome DevTools Protocol driver and contract-faithful `sidecar_sdk` test harness in `shared/test/`. These helpers stay outside runtime folders so release archives and installed plugin bundles never carry browser test code.
+
+- Render side-pane UIs at a 420x800 viewport and exercise real user workflows against the live loopback sidecar server.
+- Resolve the host `sidecar_sdk` automatically on developer machines and fall back to the shared mock loader during CI runs where the desktop host is absent.
+- Honor the `ANTIGRAVITY_TEST_BROWSER` override when locating Chrome or Edge. Fail hard in CI if no browser binary exists; report `SKIP` locally only when no Chromium executable is installed.
+- Capture failure screenshots, DOM snapshots, and diagnostic logs under `AGY_BROWSER_ARTIFACT_DIR` so GitHub Actions uploads them automatically when a run fails.
+- Keep existing unit and fake-DOM UI suites intact alongside `BrowserUi`.

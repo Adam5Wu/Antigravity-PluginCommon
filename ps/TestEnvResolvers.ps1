@@ -76,6 +76,81 @@ function Resolve-SidecarSdkLoaderUri {
     throw 'sidecar_sdk register_loader.js was not found (checked SIDECAR_SDK_LOADER, ANTIGRAVITY_APP_DATA_DIR, and standard user path).'
 }
 
+function Resolve-SidecarSdkLoaderOrMockUri {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$ForceMock
+    )
+
+    if (-not $ForceMock) {
+        $hostUri = Resolve-SidecarSdkLoaderUri -Optional
+        if (-not [string]::IsNullOrWhiteSpace($hostUri)) {
+            return $hostUri
+        }
+    }
+
+    $candidates = @(
+        (Join-Path $RepoRoot 'shared\test\mockSidecarLoader.mjs'),
+        (Join-Path $RepoRoot 'test\mockSidecarLoader.mjs')
+    )
+    foreach ($cand in $candidates) {
+        if ([System.IO.File]::Exists($cand)) {
+            return ([System.Uri]$cand).AbsoluteUri
+        }
+    }
+    throw "Neither host sidecar_sdk nor mockSidecarLoader.mjs was found under '$RepoRoot'."
+}
+
+function Resolve-ChromiumCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$Optional
+    )
+
+    foreach ($envName in @('ANTIGRAVITY_TEST_BROWSER', 'CHROME_BIN', 'CHROME_PATH')) {
+        $val = [System.Environment]::GetEnvironmentVariable($envName, 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($val) -and [System.IO.File]::Exists($val)) {
+            return $val
+        }
+    }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $pf = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $env:ProgramFiles } else { 'C:\Program Files' }
+    $pf86Var = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)', 'Process')
+    $pf86 = if (-not [string]::IsNullOrWhiteSpace($pf86Var)) { $pf86Var } else { 'C:\Program Files (x86)' }
+
+    $candidates.Add((Join-Path $pf 'Google\Chrome\Application\chrome.exe'))
+    $candidates.Add((Join-Path $pf86 'Google\Chrome\Application\chrome.exe'))
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'))
+    }
+    $candidates.Add((Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'))
+    $candidates.Add((Join-Path $pf 'Microsoft\Edge\Application\msedge.exe'))
+
+    foreach ($cand in $candidates) {
+        if ([System.IO.File]::Exists($cand)) {
+            return $cand
+        }
+    }
+
+    foreach ($cmdName in @('chrome.exe', 'msedge.exe', 'google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge')) {
+        $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+        if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
+            return $cmd.Source
+        }
+    }
+
+    if ($Optional) {
+        return $null
+    }
+    throw 'No Chromium/Chrome/Edge executable found (checked ANTIGRAVITY_TEST_BROWSER, CHROME_BIN, CHROME_PATH, standard install paths, and PATH).'
+}
+
 function Resolve-PythonToolCommand {
     [CmdletBinding()]
     param(

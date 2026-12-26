@@ -20,6 +20,18 @@ const NODE_GLOBALS = {
   SharedArrayBuffer: 'readonly',
   Int32Array: 'readonly',
   Atomics: 'readonly',
+  WebSocket: 'readonly',
+};
+
+const BROWSER_TEST_GLOBALS = {
+  ...NODE_GLOBALS,
+  ...BROWSER_GLOBALS,
+  ClipboardEvent: 'readonly',
+  DataTransfer: 'readonly',
+  Element: 'readonly',
+  HTMLInputElement: 'readonly',
+  HTMLTextAreaElement: 'readonly',
+  getComputedStyle: 'readonly',
 };
 
 const BROWSER_GLOBALS = {
@@ -70,6 +82,11 @@ export const SHARED_RULES = {
 export function createPluginEslintConfig({
   nodeFiles = ['**/*.mjs'],
   browserFiles = ['**/ui/*.js', '**/app.js'],
+  browserTestFiles = [
+    '**/test/headlessBrowser.mjs',
+    '**/tests/*Browser*.mjs',
+    '**/tests/test_browser_ui*.mjs',
+  ],
   ignores = ['**/node_modules/**', '**/dist/**', '**/shared/**'],
 } = {}) {
   return [
@@ -94,11 +111,21 @@ export function createPluginEslintConfig({
       },
       rules: SHARED_RULES,
     },
+    {
+      files: browserTestFiles,
+      languageOptions: {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        globals: BROWSER_TEST_GLOBALS,
+      },
+      rules: SHARED_RULES,
+    },
   ];
 }
 
 export default createPluginEslintConfig({
-  nodeFiles: ['js/**/*.mjs', 'lint/**/*.mjs', 'tests/**/*.mjs'],
-  browserFiles: ['ui/**/*.js'],
+  nodeFiles: ['js/**/*.mjs', 'lint/**/*.mjs', 'test/**/*.mjs', 'tests/**/*.mjs'],
+  browserFiles: ['ui/**/*.js', 'test/mockSidecarPreload.js'],
+  browserTestFiles: ['test/headlessBrowser.mjs', 'tests/Test-PluginCommonBrowser.mjs'],
   ignores: ['**/node_modules/**', '**/dist/**'],
 });
