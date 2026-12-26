@@ -4,27 +4,40 @@ Shared, dependency-free infrastructure, lint configurations, standards, and reus
 
 ## Overview
 
-`Antigravity-PluginCommon` is mounted as the `shared/` git submodule inside Antigravity plugin repositories during development and CI, and flattened selectively into standalone plugin release archives and installed bundles so plugins keep zero runtime git or submodule dependencies.
+Antigravity-PluginCommon provides common PowerShell, Node.js, Python, and browser UI helpers used across Antigravity extension repositories. Each consumer plugin mounts this repository as a git submodule during development and continuous integration, while release packaging and local registration copy only the required runtime files so installed bundles keep zero git or submodule dependencies.
+
+## Installation and Submodule Usage
+
+Consumer repositories mount this repository at `shared` and configure recursive submodule checkouts in continuous integration. When working locally with worktrees, use the recursive submodule flags or the shared machine tooling helpers so submodules initialize and clean up automatically.
+
+```powershell
+git submodule add -b dev https://github.com/Adam5Wu/Antigravity-PluginCommon.git shared
+```
+
+Release archives built through the shared packager flatten runtime files from `shared` directly into the distributable zip, allowing standalone installation via each plugin's registration script without git installed.
 
 ## Layout
 
-- `ps/`: PowerShell 5.1 shared modules (`SafeDelete.ps1`, `Mirror-PluginFiles.ps1`, `Build-PluginRelease.ps1`, `TestEnvResolvers.ps1`).
-- `js/`: Dependency-free Node.js ESM helpers (`sidecarBootstrap.mjs`, `dataDir.mjs`, `elevatedClient.mjs`, `fsSafeDelete.mjs`).
-- `py/antigravity_common/`: Stdlib-only Python package (`data_dir.py`).
-- `ui/`: Pure browser ES module helpers (`twoClickArm.js`).
-- `lint/`: Shared `PSScriptAnalyzerSettings.psd1`, `eslint.config.mjs`, and `ruff.toml`.
-- `.github/workflows/`: Self-CI (`ci.yml`) and reusable `plugin-ci.yml` / `plugin-release.yml` workflows.
-- `DOCS_STYLE.md` and `TESTING_STANDARDS.md`: Cross-repository documentation and test runner contracts.
+| Directory | Contents and Purpose |
+| :--- | :--- |
+| `ps/` | PowerShell 5.1 modules for reparse-safe deletion, bundle mirroring, deterministic release packaging, and test environment discovery. |
+| `js/` | Zero-dependency Node.js ESM helpers for sidecar bootstrap, data directory resolution, elevated IPC requests, and reparse-safe file deletion. |
+| `py/antigravity_common/` | Standard-library Python helpers for Antigravity data directories, RAMDisk discovery, and user-key sanitization. |
+| `ui/` | Browser ES module controller (`twoClickArm.js`) for keyed two-click arming and countdown confirmation. |
+| `lint/` | Shared PSScriptAnalyzer, ESLint flat configuration, and Ruff lint settings. |
+| `.github/workflows/` | Repository self-CI (`ci.yml`) and reusable plugin CI and release workflows (`plugin-ci.yml`, `plugin-release.yml`). |
+
+Documentation and test-runner contracts are defined in [DOCS_STYLE.md](DOCS_STYLE.md) and [TESTING_STANDARDS.md](TESTING_STANDARDS.md).
 
 ## Testing
 
-Run the local verification runner on Windows PowerShell 5.1:
+Run the local verification suite from Windows PowerShell 5.1 to validate encoding, PowerShell AST syntax, unit tests across all three runtimes, and available linters:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1
 ```
 
-Pass `-CiOnly` for host-independent checks, `-JsonReport <path>` for structured timings, or `-Only <suite>` to target specific suites.
+Pass `-CiOnly` for host-independent checks, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
 
 ## License
 
