@@ -6,10 +6,12 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import {
+  createEnvGuard,
   launchBrowser,
   resolveChromiumExecutable,
   runWithFailureArtifacts,
   shouldFailOnMissingBrowser,
+  waitUntil,
 } from '../test/headlessBrowser.mjs';
 import { Response as MockResponse, SidecarApp as MockSidecarApp } from '../test/mockSidecarSdk.mjs';
 
@@ -100,12 +102,12 @@ test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics,
     return;
   }
 
-  const savedEnv = {
-    ANTIGRAVITY_LS_ADDRESS: process.env.ANTIGRAVITY_LS_ADDRESS,
-    ANTIGRAVITY_CSRF_TOKEN: process.env.ANTIGRAVITY_CSRF_TOKEN,
-    ANTIGRAVITY_SIDECAR_WEB_PORT: process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
-    ANTIGRAVITY_SIDECAR_UI_TOKEN: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN,
-  };
+  const envGuard = createEnvGuard([
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_SIDECAR_WEB_PORT',
+    'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  ]);
   process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
   process.env.ANTIGRAVITY_CSRF_TOKEN = 'csrf-ui';
   process.env.ANTIGRAVITY_SIDECAR_WEB_PORT = '0';
@@ -121,12 +123,17 @@ test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics,
 </head>
 <body>
   <button id="btn-ok" type="button">Run</button>
+  <button id="btn-dis" type="button" disabled>Disabled</button>
+  <button id="btn-arm" type="button">Arm</button>
+  <button id="btn-409" type="button">Trigger 409</button>
+  <div id="toggle-box">Shown</div>
   <div id="occluded-wrap" style="position:relative;width:120px;height:40px;margin-top:8px;">
     <button id="btn-occluded" type="button" style="width:100%;height:100%;">Blocked</button>
     <div id="overlay" style="position:absolute;inset:0;background:rgba(0,0,0,0.5);"></div>
   </div>
   <input id="inp" type="text" value="" />
   <select id="sel"><option value="a">A</option><option value="b">B</option></select>
+  <select id="sel-overlay" style="opacity:0;width:20px;height:20px;"><option value="x">X</option><option value="y">Y</option></select>
   <input id="chk" type="checkbox" />
   <div id="out" style="overflow-wrap:anywhere;"></div>
   <script type="module" src="/app.js"></script>
@@ -134,7 +141,7 @@ test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics,
 </html>`, { contentType: 'text/html; charset=utf-8' }));
   app.page('/app.js', () => new MockResponse(`
 const out = document.getElementById('out');
-const state = { clicks: 0, shift: false, wheel: 0, wheelShift: false, pasted: '' };
+const state = { clicks: 0, shift: false, wheel: 0, wheelShift: false, pasted: '', armedConfirmed: false, status409: 0, overlayVal: 'x' };
 const render = () => { out.textContent = JSON.stringify(state); };
 document.getElementById('btn-ok').addEventListener('click', async (ev) => {
   state.clicks += 1;
@@ -142,6 +149,29 @@ document.getElementById('btn-ok').addEventListener('click', async (ev) => {
   const res = await window.sidecar.fetch('/api/ping', { method: 'POST', body: JSON.stringify({ n: state.clicks }) });
   const data = await res.json();
   state.server = data.n;
+  render();
+});
+const armBtn = document.getElementById('btn-arm');
+let armedAt = 0;
+armBtn.addEventListener('click', () => {
+  if (!armBtn.classList.contains('armed')) {
+    armBtn.classList.add('armed');
+    armedAt = Date.now();
+    return;
+  }
+  if (Date.now() - armedAt < 250) return;
+  armBtn.classList.remove('armed');
+  state.armedConfirmed = true;
+  document.getElementById('toggle-box').classList.add('hidden');
+  render();
+});
+document.getElementById('btn-409').addEventListener('click', async () => {
+  const res = await window.sidecar.fetch('/api/conflict', { method: 'POST', body: '{}' });
+  state.status409 = res.status;
+  render();
+});
+document.getElementById('sel-overlay').addEventListener('change', (ev) => {
+  state.overlayVal = ev.target.value;
   render();
 });
 document.getElementById('inp').addEventListener('wheel', (ev) => {
@@ -156,12 +186,18 @@ document.getElementById('inp').addEventListener('paste', (ev) => {
 });
 window.addEventListener('message', (ev) => {
   if (ev.data?.type === 'theme-change') {
-    document.documentElement.dataset.themeBg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+    document.documentElement.dataset.themeBg = bg;
+    document.documentElement.dataset.theme = bg === '#1b1b1b' ? 'dark' : 'light';
   }
 });
 render();
 `, { contentType: 'application/javascript; charset=utf-8' }));
   app.api('/api/ping', (data) => ({ ok: true, n: data.n }), 'POST');
+  app.api('/api/conflict', () => new MockResponse(JSON.stringify({ ok: false, code: 'CONFLICT' }), {
+    contentType: 'application/json',
+    status: 409,
+  }), 'POST');
 
   const server = await app.run();
   const port = server.address().port;
@@ -198,15 +234,40 @@ render();
     assert.equal(await page.getValue('#sel'), 'b');
     await page.setChecked('#chk', true);
     assert.equal(await page.evaluate(() => document.getElementById('chk').checked), true);
-    await page.dispatchHostMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '#1e1e1e' } } });
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#1e1e1e');
+    await page.assertThemeAndApiContract({ token: 'browser-tok' });
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#fafafa');
+
+    // New shared BrowserPage ergonomics: isDisabled, setSelectValue (opacity:0), clickTwoClickArm, waitForHidden, waitForText, waitUntil
+    assert.equal(await page.isDisabled('#btn-dis'), true);
+    assert.equal(await page.isDisabled('#btn-ok'), false);
+    assert.equal(await page.isDisabled('#nonexistent'), null);
+    await page.setSelectValue('#sel-overlay', 'y');
+    await page.clickTwoClickArm('#btn-arm');
+    await page.waitForHidden('#toggle-box');
+    await page.waitForText('#out', /"armedConfirmed":true/);
+    let pollHits = 0;
+    await waitUntil(() => {
+      pollHits += 1;
+      return pollHits >= 2;
+    }, { pollMs: 10, message: 'waitUntil polls Node condition' });
 
     const finalState = JSON.parse(await page.getText('#out'));
     assert.equal(finalState.wheel, 1);
     assert.equal(finalState.wheelShift, true);
     assert.equal(finalState.pasted, '192.168.1.5-20');
+    assert.equal(finalState.overlayVal, 'y');
+    assert.equal(finalState.armedConfirmed, true);
 
     await page.assertClean();
+
+    // allowHttpStatus: unallowed 409 fails assertClean(), allowed 409 passes assertClean()
+    await page.click('#btn-409');
+    await page.waitForText('#out', /"status409":409/);
+    await assert.rejects(() => page.assertClean(), /409/);
+    page.allowHttpStatus('/api/conflict', 409);
+    await page.assertClean();
+    page.clearAllowedHttpStatuses();
+    await assert.rejects(() => page.assertClean(), /409/);
 
     // Verify failure artifact capture writes PNG, HTML, and diag JSON
     await assert.rejects(
@@ -232,9 +293,6 @@ render();
     if (browser) await browser.close();
     await app.close();
     fs.rmSync(artifactDir, { recursive: true, force: true });
-    for (const [k, v] of Object.entries(savedEnv)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
+    envGuard.restore();
   }
 });

@@ -25,6 +25,37 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export async function waitUntil(fn, { timeoutMs = 8000, pollMs = 30, message = '' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() <= deadline) {
+    try {
+      const val = await fn();
+      if (val) return val;
+      lastError = null;
+    } catch (err) {
+      lastError = err;
+    }
+    await sleep(pollMs);
+  }
+  const suffix = lastError ? ` (last error: ${lastError.message})` : '';
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for condition${message ? `: ${message}` : ''}${suffix}`,
+  );
+}
+
+export function createEnvGuard(keys = []) {
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  return {
+    restore() {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    },
+  };
+}
+
 function fileExists(filePath) {
   if (!filePath || typeof filePath !== 'string') return false;
   try {
@@ -195,6 +226,20 @@ function shouldIgnoreUrl(url, ignoreUrls) {
   return false;
 }
 
+function matchesHttpRuleUrl(url, match) {
+  if (!url) return false;
+  if (match instanceof RegExp) return match.test(url);
+  if (typeof match === 'string') {
+    try {
+      if (new URL(url).pathname === match) return true;
+    } catch {
+      // Fallback to substring match (e.g., console error lines containing URLs)
+    }
+    return url.includes(match);
+  }
+  return false;
+}
+
 function createCdpConnection(wsUrl, timeoutMs) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
@@ -309,6 +354,7 @@ class BrowserPage {
     this.#unsubs = [];
     this.#requestsById = new Map();
     this.#loadWaiters = new Set();
+    this.#allowedHttpStatuses = [];
     this.#closed = false;
     this.consoleErrors = [];
     this.pageErrors = [];
@@ -323,6 +369,7 @@ class BrowserPage {
   #unsubs;
   #requestsById;
   #loadWaiters;
+  #allowedHttpStatuses;
   #closed;
 
   #send(method, params = {}, timeoutMs = 15000) {
@@ -829,6 +876,84 @@ class BrowserPage {
     }, selector);
   }
 
+  async isDisabled(selector) {
+    return this.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      return Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    }, selector);
+  }
+
+  async waitForHidden(selector, { timeoutMs = 8000, message = '' } = {}) {
+    await this.waitFor(
+      (sel) => {
+        const el = document.querySelector(sel);
+        if (!el || el.classList.contains('hidden')) return true;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return true;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width <= 0 || rect.height <= 0;
+      },
+      {
+        args: [selector],
+        timeoutMs,
+        message: message || `selector ${selector} hidden`,
+      },
+    );
+  }
+
+  async waitForText(selector, expected, { timeoutMs = 8000, message = '' } = {}) {
+    const isRegex = expected instanceof RegExp;
+    await this.waitFor(
+      (sel, pattern, flags, useRegex) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        const txt = (el.textContent || '').trim();
+        if (useRegex) {
+          return new RegExp(pattern, flags).test(txt);
+        }
+        return txt === pattern;
+      },
+      {
+        args: [selector, isRegex ? expected.source : String(expected), isRegex ? expected.flags : '', isRegex],
+        timeoutMs,
+        message: message || `${selector} text matching ${expected}`,
+      },
+    );
+  }
+
+  async setSelectValue(selector, value) {
+    await this.waitForSelector(selector, { visible: false, timeoutMs: 8000 });
+    const ok = await this.evaluate(
+      (sel, val) => {
+        const el = document.querySelector(sel);
+        if (!el) return false;
+        el.value = String(val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return el.value === String(val);
+      },
+      selector,
+      value,
+    );
+    if (!ok) {
+      throw new Error(`Failed to set select value '${value}' on ${selector}`);
+    }
+    await sleep(15);
+  }
+
+  async clickTwoClickArm(selector, { guardMs = 300, timeoutMs = 8000 } = {}) {
+    await this.click(selector);
+    await this.waitFor(
+      (sel) => Boolean(document.querySelector(sel)?.classList.contains('armed')),
+      { args: [selector], timeoutMs, message: `${selector} armed on first click` },
+    );
+    await sleep(guardMs);
+    await this.click(selector);
+  }
+
   async hasClass(selector, cls) {
     return this.evaluate(
       (sel, className) => {
@@ -879,11 +1004,82 @@ class BrowserPage {
     return Array.isArray(list) ? list : [];
   }
 
+  allowHttpStatus(pathOrRegex, status) {
+    this.#allowedHttpStatuses.push({ match: pathOrRegex, status: Number(status) });
+  }
+
+  clearAllowedHttpStatuses() {
+    this.#allowedHttpStatuses.length = 0;
+  }
+
+  #isAllowedHttpResponse(url, status) {
+    const code = Number(status);
+    return this.#allowedHttpStatuses.some((rule) => rule.status === code && matchesHttpRuleUrl(url, rule.match));
+  }
+
+  #isAllowedNetworkConsoleError(msg) {
+    if (!msg.startsWith('[network] ')) return false;
+    return this.#allowedHttpStatuses.some(
+      (rule) => msg.includes(`status of ${rule.status}`) && matchesHttpRuleUrl(msg, rule.match),
+    );
+  }
+
+  async assertThemeAndApiContract({
+    token,
+    darkBg = '#1b1b1b',
+    darkFg = '#eaeaea',
+    lightBg = '#fafafa',
+    lightFg = '#222222',
+    apiPrefix = '/api/',
+    minApiCalls = 1,
+  } = {}) {
+    if (!token) {
+      throw new Error('assertThemeAndApiContract requires token.');
+    }
+    await this.dispatchHostMessage({
+      type: 'theme-change',
+      payload: { cssVariables: { '--background': darkBg, '--foreground': darkFg } },
+    });
+    await this.waitFor(() => document.documentElement.dataset.theme === 'dark', {
+      message: 'dark theme sync',
+    });
+    await this.dispatchHostMessage({
+      type: 'theme-change',
+      payload: { cssVariables: { '--background': lightBg, '--foreground': lightFg } },
+    });
+    await this.waitFor(() => document.documentElement.dataset.theme === 'light', {
+      message: 'light theme sync',
+    });
+
+    const apiReqs = this.networkRequests.filter((r) => {
+      try {
+        return new URL(r.url).pathname.startsWith(apiPrefix);
+      } catch {
+        return false;
+      }
+    });
+    if (apiReqs.length < minApiCalls) {
+      throw new Error(`Expected at least ${minApiCalls} request(s) under ${apiPrefix}, got ${apiReqs.length}.`);
+    }
+    for (const r of apiReqs) {
+      if (r.method !== 'POST') {
+        throw new Error(`Expected POST for ${r.url}, got ${r.method}.`);
+      }
+      const hdrs = Object.fromEntries(
+        Object.entries(r.requestHeaders || {}).map(([k, v]) => [k.toLowerCase(), v]),
+      );
+      if (hdrs['x-sidecar-token'] !== token) {
+        throw new Error(`Missing or invalid X-Sidecar-Token header on ${r.url}.`);
+      }
+    }
+  }
+
   resetDiagnostics() {
     this.consoleErrors.length = 0;
     this.pageErrors.length = 0;
     this.networkRequests.length = 0;
     this.#requestsById.clear();
+    this.#allowedHttpStatuses.length = 0;
   }
 
   async assertClean({ allowStatuses = [], ignoreUrls = [], ignoreFavicon = true } = {}) {
@@ -894,7 +1090,9 @@ class BrowserPage {
       errors.push(`Page errors: ${this.pageErrors.join(' | ')}`);
     }
     if (this.consoleErrors.length > 0) {
-      const filtered = this.consoleErrors.filter((msg) => !shouldIgnoreUrl(msg, effectiveIgnore));
+      const filtered = this.consoleErrors.filter(
+        (msg) => !shouldIgnoreUrl(msg, effectiveIgnore) && !this.#isAllowedNetworkConsoleError(msg),
+      );
       if (filtered.length > 0) {
         errors.push(`Console errors: ${filtered.join(' | ')}`);
       }
@@ -906,7 +1104,9 @@ class BrowserPage {
     const badNet = this.networkRequests.filter((r) => {
       if (shouldIgnoreUrl(r.url, effectiveIgnore)) return false;
       if (r.failed && r.errorText !== 'net::ERR_ABORTED') return true;
-      if (r.status !== null && r.status >= 400 && !allowedSet.has(r.status)) return true;
+      if (r.status !== null && r.status >= 400 && !allowedSet.has(r.status) && !this.#isAllowedHttpResponse(r.url, r.status)) {
+        return true;
+      }
       return false;
     });
     if (badNet.length > 0) {
