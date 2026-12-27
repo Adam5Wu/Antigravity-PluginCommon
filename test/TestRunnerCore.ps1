@@ -106,7 +106,8 @@ function New-AgyProcessStartInfo {
         [Parameter(Mandatory = $false)][string[]]$Arguments = @(),
         [Parameter(Mandatory = $false)][string]$RawArguments = '',
         [Parameter(Mandatory = $false)][string]$WorkingDirectory = '',
-        [Parameter(Mandatory = $false)][AllowNull()][System.Collections.IDictionary]$Environment = $null
+        [Parameter(Mandatory = $false)][AllowNull()][System.Collections.IDictionary]$Environment = $null,
+        [Parameter(Mandatory = $false)][switch]$RedirectStandardInput
     )
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -115,7 +116,7 @@ function New-AgyProcessStartInfo {
     $psi.Arguments = if (-not [string]::IsNullOrEmpty($RawArguments)) { $RawArguments } else { Join-NativeCommandArgs -Arguments $Arguments }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardInput = [bool]$RedirectStandardInput
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = $utf8NoBom
@@ -172,7 +173,8 @@ function Invoke-AgyCapturedProcess {
         -Arguments $Arguments `
         -RawArguments $RawArguments `
         -WorkingDirectory $WorkingDirectory `
-        -Environment $Environment
+        -Environment $Environment `
+        -RedirectStandardInput:($null -ne $StdIn)
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -183,17 +185,17 @@ function Invoke-AgyCapturedProcess {
         if (-not $proc.Start()) {
             throw "Failed to start process '$FilePath'."
         }
-        try {
-            if ($null -ne $StdIn) {
+        if ($null -ne $StdIn) {
+            try {
                 $stdinBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($StdIn)
                 if ($stdinBytes.Length -gt 0) {
                     $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
                     $proc.StandardInput.BaseStream.Flush()
                 }
+                $proc.StandardInput.Close()
             }
-            $proc.StandardInput.Close()
+            catch {}
         }
-        catch {}
 
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errTask = $proc.StandardError.ReadToEndAsync()
@@ -660,19 +662,36 @@ function Invoke-AgyTestSuiteMatrix {
             }
         }
 
-        $defaultMaxWorkers = if ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') { 2 } else { 4 }
+        $defaultMaxWorkers = if ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') { 3 } else { 4 }
         $effMaxWorkers = if ($MaxWorkers -gt 0) { $MaxWorkers } else { [Math]::Min([Math]::Max(1, [Environment]::ProcessorCount), $defaultMaxWorkers) }
         if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
         if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
             $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))
         }
 
+        $warmModCacheSrc = $null
+        if (-not [string]::IsNullOrWhiteSpace($savedModCache) -and [System.IO.File]::Exists($savedModCache)) {
+            $warmModCacheSrc = $savedModCache
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $defaultModCache = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\ModuleAnalysisCache'
+            if ([System.IO.File]::Exists($defaultModCache)) {
+                $warmModCacheSrc = $defaultModCache
+            }
+        }
+
         $availableSlots = New-Object System.Collections.Generic.List[int]
         $slotCount = if ($parallelQueue.Count -gt 0) { [Math]::Max(1, $effMaxWorkers) } else { 1 }
         for ($slotIdx = 0; $slotIdx -lt $slotCount; $slotIdx++) {
             $availableSlots.Add($slotIdx)
-            $cDir = Join-Path $tempRoot ("agy_ps_cache_{0}_{1}" -f $runId, $slotIdx)
-            $slotCacheDirs.Add($cDir)
+            if ($null -ne $warmModCacheSrc) {
+                $cPath = Join-Path $tempRoot ("agy_ps_cache_{0}_{1}" -f $runId, $slotIdx)
+                try {
+                    [System.IO.File]::Copy($warmModCacheSrc, $cPath, $true)
+                    $slotCacheDirs.Add($cPath)
+                }
+                catch {}
+            }
         }
 
         $recordCompletion = {
@@ -780,9 +799,11 @@ function Invoke-AgyTestSuiteMatrix {
                     }
 
                     $procEnv = @{
-                        AGY_TEST_ORDER            = $orderCfg.Mode
-                        AGY_TEST_SEED             = [string]$orderCfg.Seed
-                        PSModuleAnalysisCachePath = $slotCacheDirs[$slotId]
+                        AGY_TEST_ORDER = $orderCfg.Mode
+                        AGY_TEST_SEED  = [string]$orderCfg.Seed
+                    }
+                    if ($slotId -lt $slotCacheDirs.Count) {
+                        $procEnv['PSModuleAnalysisCachePath'] = $slotCacheDirs[$slotId]
                     }
                     if (-not [string]::IsNullOrWhiteSpace($DrivePoolEnvVar)) {
                         $procEnv[$DrivePoolEnvVar] = if ($leasedDrives.Count -gt 0) { $leasedDrives -join ',' } else { $null }
@@ -807,7 +828,6 @@ function Invoke-AgyTestSuiteMatrix {
                     try {
                         $started = $proc.Start()
                         if (-not $started) { throw "Failed starting worker process for '$(Get-RunnerPropValue $suite 'Name' '')'." }
-                        try { $proc.StandardInput.Close() } catch {}
                     }
                     catch {
                         try { $proc.Dispose() } catch {}
@@ -889,9 +909,11 @@ function Invoke-AgyTestSuiteMatrix {
 
                 try {
                     $procEnv = @{
-                        AGY_TEST_ORDER            = $orderCfg.Mode
-                        AGY_TEST_SEED             = [string]$orderCfg.Seed
-                        PSModuleAnalysisCachePath = $slotCacheDirs[0]
+                        AGY_TEST_ORDER = $orderCfg.Mode
+                        AGY_TEST_SEED  = [string]$orderCfg.Seed
+                    }
+                    if ($slotCacheDirs.Count -gt 0) {
+                        $procEnv['PSModuleAnalysisCachePath'] = $slotCacheDirs[0]
                     }
                     if (-not [string]::IsNullOrWhiteSpace($DrivePoolEnvVar)) {
                         $procEnv[$DrivePoolEnvVar] = if ($leasedDrives.Count -gt 0) { $leasedDrives -join ',' } else { $null }

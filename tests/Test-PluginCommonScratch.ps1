@@ -281,7 +281,7 @@ try {
             & $writeCfg 'active' $null 1 $drive 'sub_fb'
             $availMB = [math]::Floor((New-Object System.IO.DriveInfo("${drive}:\")).AvailableFreeSpace / 1MB)
             if ($availMB -lt 1048575) {
-                $reqMB = [int]($availMB + 1)
+                $reqMB = [int][Math]::Min(1048576, $availMB + 65536)
                 $hLow = Enter-TestRamScratch -ProjectName 'LowSpace' -MinFreeMB $reqMB -Quiet
                 Assert-True (-not $hLow.Active) 'Low free space must fall back'
                 Assert-Equal $hLow.FallbackReason 'low-free-space' 'Low free space reason'
