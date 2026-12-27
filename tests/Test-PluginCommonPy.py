@@ -30,10 +30,10 @@ from antigravity_common import (  # noqa: E402
 )
 from test_order import (  # noqa: E402
     configure_unittest_order,
-    main as test_order_main,
     order_test_suite,
     resolve_test_order,
 )
+from test_order import main as test_order_main  # noqa: E402
 
 
 class TestDataDirParity(unittest.TestCase):
