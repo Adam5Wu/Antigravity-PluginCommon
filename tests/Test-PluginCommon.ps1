@@ -938,7 +938,6 @@ try {
 
     Register-TestCase 'Invoke-RepoEncodingAndDocsCheck.ps1: enforces BOM, manifest parity, and DOCS_STYLE.md hygiene' {
         $gateScript = Join-Path $repoRoot 'test\Invoke-RepoEncodingAndDocsCheck.ps1'
-        $psExe = Join-Path $PSHOME 'powershell.exe'
         $utf8Bom = New-Object System.Text.UTF8Encoding($true)
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
