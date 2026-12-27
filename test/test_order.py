@@ -99,13 +99,21 @@ def configure_unittest_order(
     return eff_mode, eff_seed
 
 
+def _normalize_item_id(raw_id: str) -> str:
+    cleaned = raw_id[len("_agy_ordered_"):] if raw_id.startswith("_agy_ordered_") else raw_id
+    parts = cleaned.rsplit(".", 2)
+    if len(parts) >= 2:
+        return f"{parts[-2]}.{parts[-1]}"
+    return cleaned
+
+
 def _collect_item_ids(item: unittest.TestCase | unittest.TestSuite) -> list[str]:
     if isinstance(item, unittest.TestSuite):
         ids: list[str] = []
         for child in item:
             ids.extend(_collect_item_ids(child))
         return ids
-    return [item.id()]
+    return [_normalize_item_id(item.id())]
 
 
 def _suite_item_sort_id(item: unittest.TestCase | unittest.TestSuite, index: int) -> str:
@@ -115,7 +123,7 @@ def _suite_item_sort_id(item: unittest.TestCase | unittest.TestSuite, index: int
             return f"empty:{index}"
         first_id = min(ids)
         return f"suite:{first_id.rsplit('.', 1)[0]}"
-    return item.id()
+    return _normalize_item_id(item.id())
 
 
 def order_test_suite(
@@ -171,6 +179,13 @@ def _load_target_suite(loader: unittest.TestLoader, target: str) -> unittest.Tes
     return loader.loadTestsFromName(target)
 
 
+def _normalize_target_salt(target: str) -> str:
+    target_path = Path(target)
+    if target.endswith(".py") or target_path.is_file():
+        return target_path.stem
+    return target.rsplit(".", 1)[-1] if "." in target else target
+
+
 def main(argv: list[str] | None = None) -> int:
     sys.dont_write_bytecode = True
     parser = argparse.ArgumentParser(description="Run Python unittest targets in deterministic test order.")
@@ -182,14 +197,23 @@ def main(argv: list[str] | None = None) -> int:
     mode, seed = resolve_test_order()
     verbosity = 2 if args.verbose else (0 if args.quiet else 1)
 
-    suites: list[unittest.TestSuite] = []
-    for target in args.targets:
-        salt = Path(target).name if target.endswith(".py") else target
+    target_entries: list[tuple[str, unittest.TestSuite]] = []
+    for idx, target in enumerate(args.targets):
+        salt = _normalize_target_salt(target)
         loader = unittest.TestLoader()
-        configure_unittest_order(loader, salt=salt, mode=mode, seed=seed)
         loaded = _load_target_suite(loader, target)
-        suites.append(order_test_suite(loaded, salt=salt, mode=mode, seed=seed))
+        ordered = order_test_suite(loaded, salt=salt, mode=mode, seed=seed)
+        target_entries.append((f"{idx}:{salt}", ordered))
 
+    if len(target_entries) > 1:
+        if mode == "canonical":
+            pass
+        elif mode == "reverse":
+            target_entries.reverse()
+        else:
+            target_entries.sort(key=lambda pair: (_sha256_key(seed, "targets", pair[0]), pair[0]))
+
+    suites = [pair[1] for pair in target_entries]
     combined = unittest.TestSuite(suites) if len(suites) > 1 else suites[0]
     result = unittest.TextTestRunner(verbosity=verbosity).run(combined)
     return 0 if result.wasSuccessful() else 1

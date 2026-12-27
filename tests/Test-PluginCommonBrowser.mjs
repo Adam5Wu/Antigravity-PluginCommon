@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   createEnvGuard,
@@ -88,7 +88,7 @@ const browserCases = [
 
       const hostLoader = process.env.AGY_HOST_SIDECAR_SDK_LOADER;
       if (hostLoader) {
-        const hostIndexPath = path.join(path.dirname(new URL(hostLoader).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'index.mjs');
+        const hostIndexPath = path.join(path.dirname(fileURLToPath(hostLoader)), 'index.mjs');
         if (fs.existsSync(hostIndexPath)) {
           const hostSdk = await import(pathToFileURL(hostIndexPath).href);
           await runSidecarParityCheck('host', hostSdk.SidecarApp, hostSdk.Response);
@@ -298,7 +298,7 @@ render();
           },
         },
         {
-          name: 'runWithFailureArtifacts writes png, html, and diag json',
+          name: 'runWithFailureArtifacts writes png, html, and diag json with unique stems',
           fn: async () => {
             const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-art-'));
             try {
@@ -309,9 +309,19 @@ render();
                   }, { outDir: artifactDir }),
                   /intentional-test-boom/,
                 );
-                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.png')), true);
-                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.html')), true);
-                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.diag.json')), true);
+                await assert.rejects(
+                  () => runWithFailureArtifacts(page, 'sample-failure', async () => {
+                    throw new Error('intentional-test-boom-2');
+                  }, { outDir: artifactDir }),
+                  /intentional-test-boom-2/,
+                );
+                const files = fs.readdirSync(artifactDir);
+                const pngs = files.filter((f) => f.startsWith(`sample-failure-${process.pid}-`) && f.endsWith('.png'));
+                const htmls = files.filter((f) => f.startsWith(`sample-failure-${process.pid}-`) && f.endsWith('.html'));
+                const diags = files.filter((f) => f.startsWith(`sample-failure-${process.pid}-`) && f.endsWith('.diag.json'));
+                assert.equal(pngs.length, 2, 'Two distinct png artifacts should be written');
+                assert.equal(htmls.length, 2, 'Two distinct html artifacts should be written');
+                assert.equal(diags.length, 2, 'Two distinct diag json artifacts should be written');
               });
             } finally {
               fs.rmSync(artifactDir, { recursive: true, force: true });

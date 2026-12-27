@@ -26,6 +26,18 @@ on:
         required: false
         type: string
         default: '.'
+      extra_runner_args:
+        required: false
+        type: string
+        default: ''
+      extra_forbidden_doc_tokens:
+        required: false
+        type: string
+        default: ''
+      shared_include:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -39,10 +51,29 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Validate release tag and version parity
-        shell: powershell
+      - name: Verify shared submodule integrity
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'shared\ps\Mirror-PluginFiles.ps1' -PathType Leaf)) {
+            throw "Missing 'shared/' submodule contents."
+          }
+          $subStatus = git submodule status --recursive
+          if ($LASTEXITCODE -ne 0) { throw "git submodule status failed." }
+          $subStatus | Write-Host
+          foreach ($line in @($subStatus)) {
+            if ($line -match '^[-+U]') {
+              throw "Submodule state is not cleanly pinned: $line"
+            }
+          }
+
+      - name: Validate release tag and version parity
+        shell: powershell
+        env:
+          INPUT_PLUGIN_ID: ${{ inputs.plugin_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedId = "$env:INPUT_PLUGIN_ID"
           $tag = "$env:GITHUB_REF_NAME"
           if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$') {
             throw "Unsupported release tag '$tag'. Expected vX.Y.Z or vX.Y.Z-rc.N."
@@ -51,8 +82,8 @@ jobs:
           $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
           $pluginJson = ([System.IO.File]::ReadAllText((Resolve-Path 'plugin.json').Path, $utf8Strict)) | ConvertFrom-Json
           $actualId = if ($pluginJson.PSObject.Properties['id'] -and $pluginJson.id) { [string]$pluginJson.id } else { [string]$pluginJson.name }
-          if ($actualId -ne '${{ inputs.plugin_id }}') {
-            throw "plugin.json id '$actualId' does not match input plugin_id '${{ inputs.plugin_id }}'."
+          if ($actualId -ne $expectedId) {
+            throw "plugin.json id '$actualId' does not match input plugin_id '$expectedId'."
           }
           if ([string]$pluginJson.version -ne $tagVer) {
             throw "plugin.json version '$($pluginJson.version)' does not match tag '$tag' ('$tagVer')."
@@ -88,60 +119,198 @@ jobs:
 
       - name: Run lint checks
         shell: powershell
+        env:
+          INPUT_ESLINT_TARGETS: ${{ inputs.eslint_targets }}
+          INPUT_HAS_PYTHON: ${{ inputs.has_python }}
+          INPUT_PYTHON_PATHS: ${{ inputs.python_paths }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
-            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck
-          }
-          Import-Module PSScriptAnalyzer
-          $repoRoot = (Resolve-Path '.').Path.TrimEnd('\', '/')
-          $sharedPrefix = ($repoRoot + '\shared\').ToLowerInvariant()
-          $distPrefix = ($repoRoot + '\dist\').ToLowerInvariant()
-          $psFiles = Get-ChildItem -Path $repoRoot -Include *.ps1,*.psm1 -Recurse -File | Where-Object {
-            $low = $_.FullName.ToLowerInvariant()
-            (-not $low.StartsWith($sharedPrefix)) -and (-not $low.StartsWith($distPrefix))
-          }
-          $findings = @()
-          foreach ($pf in $psFiles) {
-            $findings += Invoke-ScriptAnalyzer -Path $pf.FullName -Settings 'shared\lint\PSScriptAnalyzerSettings.psd1'
-          }
-          $blocking = @($findings | Where-Object { $_.Severity -in @('Error', 'Warning') })
-          if ($blocking.Count -gt 0) {
-            $blocking | Format-Table -AutoSize | Out-String | Write-Host
-            throw "PSScriptAnalyzer reported $($blocking.Count) blocking finding(s)."
-          }
+          $eslintTargets = @(("$env:INPUT_ESLINT_TARGETS").Split(@(' ', ','), [System.StringSplitOptions]::RemoveEmptyEntries))
+          if ($eslintTargets.Count -eq 0) { $eslintTargets = @('.') }
+          $hasPython = ($env:INPUT_HAS_PYTHON -eq 'true')
+          $pyTargets = @(("$env:INPUT_PYTHON_PATHS").Split(@(' ', ','), [System.StringSplitOptions]::RemoveEmptyEntries))
+          if ($pyTargets.Count -eq 0) { $pyTargets = @('tools', 'tests') }
 
-          $eslintDir = Join-Path $env:RUNNER_TEMP 'eslint-runner'
-          New-Item -ItemType Directory -Path $eslintDir -Force | Out-Null
-          npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Failed installing eslint@9" }
-          $eslintBin = Join-Path $eslintDir 'node_modules\.bin\eslint.cmd'
-          $cfg = if (Test-Path -LiteralPath 'eslint.config.mjs' -PathType Leaf) { 'eslint.config.mjs' } else { 'shared\lint\eslint.config.mjs' }
-          $targets = @('${{ inputs.eslint_targets }}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
-          if ($targets.Count -eq 0) { $targets = @('.') }
-          & $eslintBin --config $cfg @targets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath 'shared\test\Invoke-PluginLint.ps1' -PathType Leaf) {
+            $lintArgs = @{
+              RepoRoot            = '.'
+              EslintTargets       = $eslintTargets
+              InstallMissingTools = $true
+            }
+            if ($hasPython) {
+              $lintArgs.HasPython = $true
+              $lintArgs.PythonPaths = $pyTargets
+            }
+            $global:LASTEXITCODE = 0
+            & 'shared\test\Invoke-PluginLint.ps1' @lintArgs
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          else {
+            if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+              Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+              Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck
+            }
+            Import-Module PSScriptAnalyzer
+            $repoRoot = (Resolve-Path '.').Path.TrimEnd('\', '/')
+            $sharedPrefix = ($repoRoot + '\shared\').ToLowerInvariant()
+            $distPrefix = ($repoRoot + '\dist\').ToLowerInvariant()
+            $psFiles = Get-ChildItem -Path $repoRoot -Include *.ps1,*.psm1,*.psd1 -Recurse -File | Where-Object {
+              $low = $_.FullName.ToLowerInvariant()
+              (-not $low.StartsWith($sharedPrefix)) -and (-not $low.StartsWith($distPrefix))
+            }
+            $findings = @()
+            foreach ($pf in $psFiles) {
+              $findings += Invoke-ScriptAnalyzer -Path $pf.FullName -Settings 'shared\lint\PSScriptAnalyzerSettings.psd1'
+            }
+            $blocking = @($findings | Where-Object { $_.Severity -in @('Error', 'Warning') })
+            if ($blocking.Count -gt 0) {
+              $blocking | Format-Table -AutoSize | Out-String | Write-Host
+              throw "PSScriptAnalyzer reported $($blocking.Count) blocking finding(s)."
+            }
 
-          if ('${{ inputs.has_python }}' -eq 'true') {
-            python -m pip install --quiet ruff
-            if ($LASTEXITCODE -ne 0) { throw "Failed installing ruff" }
-            $pyTargets = @('${{ inputs.python_paths }}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
-            if ($pyTargets.Count -eq 0) { $pyTargets = @('tools', 'tests') }
-            & ruff check --config 'shared\lint\ruff.toml' @pyTargets
+            $eslintDir = Join-Path $env:RUNNER_TEMP 'eslint-runner'
+            New-Item -ItemType Directory -Path $eslintDir -Force | Out-Null
+            npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed installing eslint@9" }
+            $eslintBin = Join-Path $eslintDir 'node_modules\.bin\eslint.cmd'
+            $cfg = if (Test-Path -LiteralPath 'eslint.config.mjs' -PathType Leaf) { 'eslint.config.mjs' } else { 'shared\lint\eslint.config.mjs' }
+            & $eslintBin --config $cfg @eslintTargets
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            if ($hasPython) {
+              python -m pip install --quiet ruff
+              if ($LASTEXITCODE -ne 0) { throw "Failed installing ruff" }
+              & ruff check --config 'shared\lint\ruff.toml' @pyTargets
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Docs hygiene check
+        shell: powershell
+        env:
+          INPUT_PLUGIN_ID: ${{ inputs.plugin_id }}
+          INPUT_EXTRA_FORBIDDEN_DOC_TOKENS: ${{ inputs.extra_forbidden_doc_tokens }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1' -PathType Leaf) {
+            $docsArgs = @{
+              RepoRoot         = '.'
+              ExpectedPluginId = "$env:INPUT_PLUGIN_ID"
+              SkipNodeCheck    = $true
+              SkipPythonCheck  = $true
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:INPUT_EXTRA_FORBIDDEN_DOC_TOKENS)) {
+              $docsArgs.ExtraForbiddenDocTokens = @("$env:INPUT_EXTRA_FORBIDDEN_DOC_TOKENS")
+            }
+            $global:LASTEXITCODE = 0
+            & 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1' @docsArgs
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          else {
+            $repoRoot = (Resolve-Path '.').Path.TrimEnd('\', '/')
+            $sharedPrefix = ($repoRoot + '\shared\').ToLowerInvariant()
+            $mdFiles = Get-ChildItem -Path $repoRoot -Filter '*.md' -Recurse -File | Where-Object {
+              -not $_.FullName.ToLowerInvariant().StartsWith($sharedPrefix)
+            }
+            $genericPatterns = @(
+              '(?i)(?<![A-Za-z0-9_])C:[\\/]Users[\\/](?!<user>\b|Public\b|Default\b)[A-Za-z0-9._-]+',
+              '(?i)(?<![A-Za-z0-9_])/(?:home|Users)/(?!<user>\b)[A-Za-z0-9._-]+'
+            )
+            $extraTokens = @(("$env:INPUT_EXTRA_FORBIDDEN_DOC_TOKENS").Split(@(',', "`r", "`n"), [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $hits = New-Object System.Collections.Generic.List[string]
+            foreach ($mf in $mdFiles) {
+              $text = [System.IO.File]::ReadAllText($mf.FullName)
+              $rel = $mf.FullName.Substring($repoRoot.Length).TrimStart('\')
+              foreach ($pat in $genericPatterns) {
+                $m = [regex]::Match($text, $pat)
+                if ($m.Success) {
+                  $hits.Add("${rel}: contains user-specific path '$($m.Value)'")
+                }
+              }
+              foreach ($tok in $extraTokens) {
+                if ($text.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  $hits.Add("${rel}: contains forbidden token '$tok'")
+                }
+              }
+            }
+            if ($hits.Count -gt 0) {
+              throw ("Docs hygiene check failed:`n" + ($hits -join "`n"))
+            }
           }
 
       - name: Run programmatic checks (WinPS 5.1 -CiOnly)
         shell: powershell
+        env:
+          AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
+          INPUT_PLUGIN_ID: ${{ inputs.plugin_id }}
+          INPUT_TEST_RUNNER: ${{ inputs.test_runner }}
+          INPUT_EXTRA_RUNNER_ARGS: ${{ inputs.extra_runner_args }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '${{ inputs.test_runner }}' -CiOnly
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pluginId = "$env:INPUT_PLUGIN_ID"
+          $runner = "$env:INPUT_TEST_RUNNER"
+          $extra = @(("$env:INPUT_EXTRA_RUNNER_ARGS").Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+          $defaultReport = Join-Path $env:RUNNER_TEMP 'ci-report.json'
+          $hasJsonReport = $false
+          $reportPath = $defaultReport
+          for ($i = 0; $i -lt $extra.Count; $i++) {
+            $tok = $extra[$i]
+            if ($tok -imatch '^-JsonReport$') {
+              $hasJsonReport = $true
+              if (($i + 1) -lt $extra.Count -and (-not $extra[$i + 1].StartsWith('-'))) {
+                $reportPath = $extra[$i + 1]
+              }
+              break
+            }
+            elseif ($tok -imatch '^-JsonReport:(.+)$') {
+              $hasJsonReport = $true
+              $reportPath = $Matches[1].Trim('"', "'")
+              break
+            }
+          }
+          if (-not $hasJsonReport) {
+            $extra += @('-JsonReport', $defaultReport)
+          }
+          $global:LASTEXITCODE = 0
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -CiOnly @extra
+          $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY) -and [System.IO.File]::Exists($reportPath)) {
+            try {
+              $rep = ([System.IO.File]::ReadAllText($reportPath)) | ConvertFrom-Json
+              $modeProp = $rep.PSObject.Properties['orderMode']
+              $seedProp = $rep.PSObject.Properties['orderSeed']
+              $modeVal = if ($null -ne $modeProp) { [string]$modeProp.Value } else { '' }
+              $seedVal = if ($null -ne $seedProp -and $null -ne $seedProp.Value) { [string]$seedProp.Value } else { '' }
+              if (-not [string]::IsNullOrWhiteSpace($modeVal) -and -not [string]::IsNullOrWhiteSpace($seedVal)) {
+                $summaryLines = @(
+                  "### Test Order Replay ($pluginId)",
+                  "- Mode: ``$modeVal`` | Seed: ``$seedVal``",
+                  "- Replay: ``powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -Order $modeVal -OrderSeed $seedVal``",
+                  ""
+                )
+                [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summaryLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+              }
+            }
+            catch {
+              Write-Host "Notice: unable to parse CI report '$reportPath' for step summary: $($_.Exception.Message)"
+            }
+          }
+          if ($exitCode -ne 0) { exit $exitCode }
+
+      - name: Upload browser UI failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-ui-failure-${{ inputs.plugin_id }}
+          path: ${{ runner.temp }}\browser-ui-artifacts
+          if-no-files-found: ignore
 
       - name: Build deterministic plugin release assets
         shell: powershell
+        env:
+          INPUT_EXTRA_ASSETS_SCRIPT: ${{ inputs.extra_assets_script }}
+          INPUT_SHARED_INCLUDE: ${{ inputs.shared_include }}
         run: |
           $ErrorActionPreference = 'Stop'
           $buildArgs = @(
@@ -151,9 +320,16 @@ jobs:
             '-TagName', "$env:GITHUB_REF_NAME",
             '-OutputDir', 'dist'
           )
-          if (-not [string]::IsNullOrWhiteSpace('${{ inputs.extra_assets_script }}')) {
-            $buildArgs += @('-ExtraAssetsScript', '${{ inputs.extra_assets_script }}')
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_EXTRA_ASSETS_SCRIPT)) {
+            $buildArgs += @('-ExtraAssetsScript', "$env:INPUT_EXTRA_ASSETS_SCRIPT")
           }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_SHARED_INCLUDE)) {
+            $includeItems = @(("$env:INPUT_SHARED_INCLUDE").Split(@(',', ' '), [System.StringSplitOptions]::RemoveEmptyEntries))
+            if ($includeItems.Count -gt 0) {
+              $buildArgs += @('-SharedInclude', ($includeItems -join ','))
+            }
+          }
+          $global:LASTEXITCODE = 0
           & powershell.exe @buildArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

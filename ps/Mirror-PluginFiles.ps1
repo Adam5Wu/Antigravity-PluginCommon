@@ -660,3 +660,130 @@ function Write-TextAtomicUtf8NoBom {
         }
     }
 }
+
+function Write-RegisteredSidecarManifest {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [Alias('SourceManifestPath')]
+        [string]$SourcePath,
+
+        [Parameter(Mandatory = $true)]
+        [Alias('DestManifestPath')]
+        [string]$DestPath,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$CommandArgs,
+
+        [Parameter(Mandatory = $false)]
+        [hashtable]$SetEnv = @{},
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RemoveEnvKeys = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RemoveEnvPrefixes = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string]$SyncTimestampEnvVar = '',
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(2, 32)]
+        [int]$JsonDepth = 8,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$PassThru
+    )
+
+    if (-not [System.IO.File]::Exists($SourcePath)) {
+        throw "Source sidecar manifest not found: '$SourcePath'"
+    }
+
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+    $rawText = [System.IO.File]::ReadAllText($SourcePath, $utf8Strict)
+    if ([string]::IsNullOrWhiteSpace($rawText)) {
+        throw "Source sidecar manifest is empty: '$SourcePath'"
+    }
+    $template = $rawText | ConvertFrom-Json
+    if ($null -eq $template) {
+        throw "Parsed null JSON from sidecar manifest '$SourcePath'"
+    }
+
+    $removeSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rk in @($RemoveEnvKeys)) {
+        if (-not [string]::IsNullOrWhiteSpace($rk)) {
+            [void]$removeSet.Add($rk.Trim())
+        }
+    }
+
+    $sidecarEnv = [ordered]@{}
+    if ($template.PSObject.Properties['env'] -and $null -ne $template.env) {
+        foreach ($ep in $template.env.PSObject.Properties) {
+            $name = [string]$ep.Name
+            if ($removeSet.Contains($name)) {
+                continue
+            }
+            $skipPrefix = $false
+            foreach ($pfx in @($RemoveEnvPrefixes)) {
+                if (-not [string]::IsNullOrEmpty($pfx) -and $name.StartsWith($pfx, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $skipPrefix = $true
+                    break
+                }
+            }
+            if ($skipPrefix) {
+                continue
+            }
+            $sidecarEnv[$name] = $ep.Value
+        }
+    }
+
+    foreach ($k in $SetEnv.Keys) {
+        $keyStr = [string]$k
+        if ($null -eq $SetEnv[$k]) {
+            if ($sidecarEnv.Contains($keyStr)) {
+                $sidecarEnv.Remove($keyStr)
+            }
+        }
+        else {
+            $sidecarEnv[$keyStr] = $SetEnv[$k]
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($SyncTimestampEnvVar)) {
+        $sidecarEnv[$SyncTimestampEnvVar] = [DateTime]::UtcNow.ToString('o')
+    }
+
+    $extraProps = [ordered]@{}
+    foreach ($prop in $template.PSObject.Properties) {
+        if ($prop.Name -in @('command', 'args', 'restart_policy', 'env')) {
+            continue
+        }
+        $extraProps[$prop.Name] = $prop.Value
+    }
+
+    $ordered = [ordered]@{}
+    $ordered['command'] = if ($template.PSObject.Properties['command'] -and -not [string]::IsNullOrWhiteSpace([string]$template.command)) {
+        [string]$template.command
+    }
+    else {
+        'node'
+    }
+    $ordered['args'] = [string[]]@($CommandArgs)
+    $ordered['restart_policy'] = if ($template.PSObject.Properties['restart_policy'] -and -not [string]::IsNullOrWhiteSpace([string]$template.restart_policy)) {
+        [string]$template.restart_policy
+    }
+    else {
+        'always'
+    }
+    $ordered['env'] = $sidecarEnv
+    foreach ($ek in $extraProps.Keys) {
+        $ordered[$ek] = $extraProps[$ek]
+    }
+
+    $jsonOut = ($ordered | ConvertTo-Json -Depth $JsonDepth) + "`n"
+    Write-TextAtomicUtf8NoBom -Path $DestPath -Content $jsonOut
+
+    if ($PassThru) {
+        return $ordered
+    }
+}

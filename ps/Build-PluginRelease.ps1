@@ -38,6 +38,7 @@ param(
         '.pytest_cache',
         '.ruff_cache',
         'node_modules',
+        'TODO.md',
         '*.log',
         '*.tmp',
         '*.lock',
@@ -52,13 +53,14 @@ param(
     [hashtable]$ExtraAssetsArgs = @{},
 
     [Parameter(Mandatory = $false)]
+    [string[]]$SharedInclude = @(),
+
+    [Parameter(Mandatory = $false)]
     [switch]$SkipVersionCheck
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-. (Join-Path $PSScriptRoot 'SafeDelete.ps1')
 
 if ($TagName -notmatch '^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$') {
     throw "Unsupported tag format '$TagName'. Expected vX.Y.Z or vX.Y.Z-rc.N."
@@ -147,15 +149,39 @@ function Test-ReleaseExcludedRelPath {
     return $false
 }
 
+$normalizedSharedInclude = @(
+    foreach ($rawEntry in @($SharedInclude)) {
+        if ([string]::IsNullOrWhiteSpace($rawEntry)) { continue }
+        foreach ($part in ($rawEntry -split '[,;\s]+')) {
+            $trimmed = ($part -replace '\\', '/').Trim().TrimStart('/')
+            if ($trimmed.StartsWith('shared/', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $trimmed = $trimmed.Substring(7)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                $trimmed
+            }
+        }
+    }
+)
+
 function Test-SharedRuntimeRelPath {
-    param([Parameter(Mandatory = $true)][string]$RelInSharedForward)
+    param(
+        [Parameter(Mandatory = $true)][string]$RelInSharedForward,
+        [Parameter(Mandatory = $false)][string[]]$ExtraIncludePatterns = @()
+    )
 
     if ($RelInSharedForward -ieq 'LICENSE') { return $true }
     if ($RelInSharedForward -ieq 'ps/SafeDelete.ps1') { return $true }
     if ($RelInSharedForward -ieq 'ps/Mirror-PluginFiles.ps1') { return $true }
     if ($RelInSharedForward -ilike 'js/*.mjs') { return $true }
     if ($RelInSharedForward -ilike 'ui/*.js') { return $true }
-    if ($RelInSharedForward -ilike 'py/*.py') { return $true }
+
+    foreach ($pat in @($ExtraIncludePatterns)) {
+        if ([string]::IsNullOrWhiteSpace($pat)) { continue }
+        if ($RelInSharedForward -ieq $pat -or $RelInSharedForward -ilike $pat) {
+            return $true
+        }
+    }
     return $false
 }
 
@@ -184,15 +210,12 @@ function Get-ValidatedZipEntryBytes {
         }
         [void]$utf8Strict.GetString($rawBytes)
     }
-    return $rawBytes
+    return ,$rawBytes
 }
 
 if (-not [System.IO.Directory]::Exists($outFull)) {
     [void][System.IO.Directory]::CreateDirectory($outFull)
 }
-
-$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy_rel_stage_" + [Guid]::NewGuid().ToString('N'))
-[void][System.IO.Directory]::CreateDirectory($stageDir)
 
 $zipName = "$pluginId-$TagName.zip"
 $zipOutPath = Join-Path $outFull $zipName
@@ -242,21 +265,11 @@ try {
             foreach ($file in $cur.GetFiles()) {
                 if ($file.Name -ilike '*.pyc' -or $file.Name -ilike '*.pyo') { continue }
                 $relInShared = $file.FullName.Substring($sharedDir.Length).TrimStart('\') -replace '\\', '/'
-                if (Test-SharedRuntimeRelPath -RelInSharedForward $relInShared) {
+                if (Test-SharedRuntimeRelPath -RelInSharedForward $relInShared -ExtraIncludePatterns $normalizedSharedInclude) {
                     $stagedFiles["shared/$relInShared"] = $file.FullName
                 }
             }
         }
-    }
-
-    foreach ($kv in $stagedFiles.GetEnumerator()) {
-        $dstPath = Join-Path $stageDir ($kv.Key -replace '/', '\')
-        $dstParent = Split-Path -Parent $dstPath
-        if (-not [System.IO.Directory]::Exists($dstParent)) {
-            [void][System.IO.Directory]::CreateDirectory($dstParent)
-        }
-        $bytes = Get-ValidatedZipEntryBytes -SourcePath $kv.Value -RelForwardPath $kv.Key
-        [System.IO.File]::WriteAllBytes($dstPath, $bytes)
     }
 
     Add-Type -AssemblyName System.IO.Compression
@@ -267,14 +280,15 @@ try {
     try {
         $archive = New-Object System.IO.Compression.ZipArchive($fsOut, [System.IO.Compression.ZipArchiveMode]::Create, $false)
         try {
-            foreach ($relKey in $stagedFiles.Keys) {
-                $stagedFile = Join-Path $stageDir ($relKey -replace '/', '\')
-                $entryBytes = [System.IO.File]::ReadAllBytes($stagedFile)
-                $entry = $archive.CreateEntry($relKey, [System.IO.Compression.CompressionLevel]::Optimal)
+            foreach ($kv in $stagedFiles.GetEnumerator()) {
+                $entryBytes = Get-ValidatedZipEntryBytes -SourcePath $kv.Value -RelForwardPath $kv.Key
+                $entry = $archive.CreateEntry($kv.Key, [System.IO.Compression.CompressionLevel]::Optimal)
                 $entry.LastWriteTime = $fixedTimestamp
                 $entryStream = $entry.Open()
                 try {
-                    $entryStream.Write($entryBytes, 0, $entryBytes.Length)
+                    if ($null -ne $entryBytes -and $entryBytes.Length -gt 0) {
+                        $entryStream.Write($entryBytes, 0, $entryBytes.Length)
+                    }
                 }
                 finally {
                     $entryStream.Dispose()
@@ -356,8 +370,5 @@ try {
 finally {
     if ([System.IO.File]::Exists($zipTmpPath)) {
         try { [System.IO.File]::Delete($zipTmpPath) } catch {}
-    }
-    if ([System.IO.Directory]::Exists($stageDir)) {
-        try { Remove-DirectoryReparseSafe -Path $stageDir } catch {}
     }
 }

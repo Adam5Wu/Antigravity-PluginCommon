@@ -21,6 +21,7 @@ const NODE_GLOBALS = {
   Int32Array: 'readonly',
   Atomics: 'readonly',
   WebSocket: 'readonly',
+  structuredClone: 'readonly',
 };
 
 const BROWSER_GLOBALS = {
@@ -37,6 +38,7 @@ const BROWSER_GLOBALS = {
   MutationObserver: 'readonly',
   Node: 'readonly',
   Request: 'readonly',
+  ResizeObserver: 'readonly',
   Response: 'readonly',
   URL: 'readonly',
   URLSearchParams: 'readonly',
@@ -45,6 +47,7 @@ const BROWSER_GLOBALS = {
   console: 'readonly',
   document: 'readonly',
   fetch: 'readonly',
+  getComputedStyle: 'readonly',
   history: 'readonly',
   localStorage: 'readonly',
   location: 'readonly',
@@ -54,6 +57,7 @@ const BROWSER_GLOBALS = {
   cancelAnimationFrame: 'readonly',
   setInterval: 'readonly',
   setTimeout: 'readonly',
+  structuredClone: 'readonly',
   window: 'readonly',
 };
 

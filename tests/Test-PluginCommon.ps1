@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
     Unit tests for ps/SafeDelete.ps1, ps/Mirror-PluginFiles.ps1, ps/Build-PluginRelease.ps1,
-    and ps/TestEnvResolvers.ps1.
+    ps/TestRamScratch.ps1, and test/*.ps1 / test/checkSyntax.mjs helpers.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -13,7 +13,11 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
 . (Join-Path $repoRoot 'ps\Mirror-PluginFiles.ps1')
-. (Join-Path $repoRoot 'ps\TestEnvResolvers.ps1')
+. (Join-Path $repoRoot 'ps\TestRamScratch.ps1')
+. (Join-Path $repoRoot 'test\TestCliResolvers.ps1')
+. (Join-Path $repoRoot 'test\TestOrder.ps1')
+. (Join-Path $repoRoot 'test\TestPerfBudget.ps1')
+. (Join-Path $repoRoot 'test\TestRunnerCore.ps1')
 
 $buildScript = Join-Path $repoRoot 'ps\Build-PluginRelease.ps1'
 
@@ -206,9 +210,50 @@ try {
         Assert-True $valid 'Layout validation passed'
     }
 
-    Register-TestCase 'Build-PluginRelease: deterministic zip, shared flattening, extra assets & unified SHA256SUMS.txt' {
+    Register-TestCase 'Mirror-PluginFiles: Write-RegisteredSidecarManifest writes atomic UTF-8 no-BOM with trailing LF and uniform env' {
+        $srcManifest = Join-Path $tempRoot 'src_sidecar.json'
+        $dstManifest = Join-Path $tempRoot 'dst\sidecar.json'
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $srcObj = [ordered]@{
+            command        = 'node'
+            args           = @('old.mjs')
+            restart_policy = 'always'
+            env            = [ordered]@{
+                KEEP_ME               = 'yes'
+                SERIAL_MONITOR_SCRIPT = 'stale'
+                CRB_TEST_STALE        = 'drop'
+            }
+            display_name   = 'Demo'
+            has_web_ui     = $true
+        }
+        [System.IO.File]::WriteAllText($srcManifest, ($srcObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+
+        Write-RegisteredSidecarManifest `
+            -SourcePath $srcManifest `
+            -DestPath $dstManifest `
+            -CommandArgs @('main.mjs') `
+            -SetEnv @{ CUSTOM_KEY = 'val' } `
+            -RemoveEnvKeys @('SERIAL_MONITOR_SCRIPT') `
+            -RemoveEnvPrefixes @('CRB_TEST_') `
+            -SyncTimestampEnvVar 'DEMO_SYNCED_AT'
+
+        $rawBytes = [System.IO.File]::ReadAllBytes($dstManifest)
+        Assert-True (-not ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)) 'sidecar.json must have no BOM'
+        $rawText = $utf8NoBom.GetString($rawBytes)
+        Assert-True $rawText.EndsWith("`n") 'sidecar.json preserves trailing newline'
+        $parsed = $rawText | ConvertFrom-Json
+        Assert-Equal $parsed.args[0] 'main.mjs' 'args updated'
+        Assert-Equal $parsed.display_name 'Demo' 'extra metadata preserved'
+        Assert-Equal $parsed.env.KEEP_ME 'yes' 'unrelated env preserved'
+        Assert-Equal $parsed.env.CUSTOM_KEY 'val' 'SetEnv applied'
+        Assert-True ($null -eq $parsed.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'RemoveEnvKeys applied'
+        Assert-True ($null -eq $parsed.env.PSObject.Properties['CRB_TEST_STALE']) 'RemoveEnvPrefixes applied'
+        Assert-True (-not [string]::IsNullOrWhiteSpace($parsed.env.DEMO_SYNCED_AT)) 'SyncTimestampEnvVar populated'
+    }
+
+    Register-TestCase 'Build-PluginRelease: deterministic zip, TODO.md exclusion, SharedInclude opt-in, extra assets & unified SHA256SUMS.txt' {
         $mockRepo = Join-Path $tempRoot 'mock_plugin_repo'
-        foreach ($d in @('assets', 'docs', 'sidecars\demo', 'tests', 'shared\.git', 'shared\test', 'shared\tests', 'shared\ps', 'shared\js', 'shared\ui', 'scripts')) {
+        foreach ($d in @('assets', 'docs', 'sidecars\demo', 'tests', 'shared\.git', 'shared\test', 'shared\tests', 'shared\ps', 'shared\js', 'shared\ui', 'shared\py\antigravity_common', 'scripts')) {
             [void][System.IO.Directory]::CreateDirectory((Join-Path $mockRepo $d))
         }
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -216,6 +261,7 @@ try {
 
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'plugin.json'), '{"id":"demo-plugin","version":"1.2.3"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'sidecars\demo\package.json'), '{"name":"demo","version":"1.2.3"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'TODO.md'), '# Internal TODO', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'Register-Plugin.ps1'), "Write-Host 'hi'`r`n", $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'assets\logo.svg'), '<svg/>', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'assets\panel-dark.png'), 'png', $utf8NoBom)
@@ -228,14 +274,19 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\tests\x.ps1'), 'x', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\SafeDelete.ps1'), '# safe', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\Mirror-PluginFiles.ps1'), '# mirror', $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\TestRamScratch.ps1'), '# scratch', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\dataDir.mjs'), 'export const x = 1;', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ui\twoClickArm.js'), 'export class TwoClickArmController {}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\data_dir.py'), 'def f(): pass', $utf8NoBom)
 
         $extraScript = Join-Path $mockRepo 'scripts\Extra.ps1'
         [System.IO.File]::WriteAllText($extraScript, "param([string]`$OutputDir)`n[System.IO.File]::WriteAllText((Join-Path `$OutputDir 'extra-asset.json'), '{""ok"":true}', (New-Object System.Text.UTF8Encoding(`$false)))`n", $utf8Bom)
 
         $out1 = Join-Path $tempRoot 'dist1'
         $out2 = Join-Path $tempRoot 'dist2'
+        $outScratch = Join-Path $tempRoot 'dist_scratch'
+        $outPy = Join-Path $tempRoot 'dist_py'
 
         $r1 = & $buildScript -RepoRoot $mockRepo -TagName 'v1.2.3' -OutputDir $out1 -ExtraAssetsScript 'scripts\Extra.ps1'
         Start-Sleep -Milliseconds 1100
@@ -256,6 +307,9 @@ try {
             Assert-True ($names -contains 'shared/ps/Mirror-PluginFiles.ps1') 'shared runtime PS included'
             Assert-True ($names -contains 'shared/js/dataDir.mjs') 'shared runtime JS included'
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
+            Assert-True (-not ($names -contains 'TODO.md')) 'TODO.md excluded by default'
+            Assert-True (-not ($names -contains 'shared/ps/TestRamScratch.ps1')) 'shared/ps/TestRamScratch.ps1 excluded by default'
+            Assert-True (-not ($names -contains 'shared/py/antigravity_common/data_dir.py')) 'shared/py/*.py excluded by default'
             Assert-True (-not ($names -contains 'assets/panel-dark.png')) 'Dev screenshots excluded'
             Assert-True (-not ($names -contains 'tests/Test-Demo.ps1')) 'tests/ excluded'
             Assert-True (-not ($names -contains 'shared/.git/HEAD')) 'shared/.git excluded'
@@ -271,6 +325,30 @@ try {
         }
         finally {
             $zip.Dispose()
+        }
+
+        # Opt-in SharedInclude for TestRamScratch.ps1 only
+        $null = & $buildScript -RepoRoot $mockRepo -TagName 'v1.2.3' -OutputDir $outScratch -SharedInclude @('ps/TestRamScratch.ps1')
+        $zipScratch = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $outScratch 'demo-plugin-v1.2.3.zip'))
+        try {
+            $sNames = [string[]]@($zipScratch.Entries | ForEach-Object { $_.FullName })
+            Assert-True ($sNames -contains 'shared/ps/TestRamScratch.ps1') 'SharedInclude opts in TestRamScratch.ps1'
+            Assert-True (-not ($sNames -contains 'shared/py/antigravity_common/data_dir.py')) 'py/*.py remains excluded'
+        }
+        finally {
+            $zipScratch.Dispose()
+        }
+
+        # Opt-in SharedInclude for py/*.py only
+        $null = & $buildScript -RepoRoot $mockRepo -TagName 'v1.2.3' -OutputDir $outPy -SharedInclude @('py/*.py')
+        $zipPy = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $outPy 'demo-plugin-v1.2.3.zip'))
+        try {
+            $pNames = [string[]]@($zipPy.Entries | ForEach-Object { $_.FullName })
+            Assert-True ($pNames -contains 'shared/py/antigravity_common/data_dir.py') 'SharedInclude opts in py/*.py'
+            Assert-True (-not ($pNames -contains 'shared/ps/TestRamScratch.ps1')) 'TestRamScratch.ps1 remains excluded'
+        }
+        finally {
+            $zipPy.Dispose()
         }
 
         $sumsBytes = [System.IO.File]::ReadAllBytes((Join-Path $out1 'SHA256SUMS.txt'))
@@ -421,6 +499,22 @@ try {
             Assert-Equal $env:TMP $origMockTemp 'TMP restored after Exit-TestRamScratch'
             Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter '*.json')).Count 0 'Outer lock removed on exit'
             Assert-True ($null -eq [System.Environment]::GetEnvironmentVariable('AGY_TEST_RAM_SCRATCH_ACTIVE', 'Process')) 'AGY_TEST_RAM_SCRATCH_ACTIVE cleared'
+
+            # Pre-existing AGY_TEST_FIXED_TEMP_DIR / CRB_TEST_FIXED_TEMP_DIR must be preserved and restored
+            $preFixedAgy = Join-Path $caseDir 'pre_fixed_agy'
+            $preFixedCrb = Join-Path $caseDir 'pre_fixed_crb'
+            [void][System.IO.Directory]::CreateDirectory($preFixedAgy)
+            [void][System.IO.Directory]::CreateDirectory($preFixedCrb)
+            $env:AGY_TEST_FIXED_TEMP_DIR = $preFixedAgy
+            $env:CRB_TEST_FIXED_TEMP_DIR = $preFixedCrb
+            $hPreserved = Enter-TestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1 -Quiet
+            Assert-True $hPreserved.Active 'Enter-TestRamScratch active with pre-existing fixed temp'
+            Assert-Equal $hPreserved.FixedTempDir $preFixedAgy 'FixedTempDir preserves existing AGY_TEST_FIXED_TEMP_DIR'
+            Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $preFixedAgy 'AGY_TEST_FIXED_TEMP_DIR not clobbered'
+            Assert-Equal $env:CRB_TEST_FIXED_TEMP_DIR $preFixedCrb 'CRB_TEST_FIXED_TEMP_DIR not clobbered'
+            Exit-TestRamScratch -Handle $hPreserved -Quiet
+            Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $preFixedAgy 'AGY_TEST_FIXED_TEMP_DIR restored after exit'
+            Assert-Equal $env:CRB_TEST_FIXED_TEMP_DIR $preFixedCrb 'CRB_TEST_FIXED_TEMP_DIR restored after exit'
         }
         finally {
             if ($null -ne $outerHandle -and $outerHandle.Active) {
@@ -687,7 +781,7 @@ try {
             pid = [int]$PID; startFileTimeUtc = $selfFt; kind = 'test'; runDir = 'proj-live-000003'
         } | ConvertTo-Json -Compress), $utf8NoBom)
 
-        Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir | Out-Null
 
         Assert-True (-not [System.IO.Directory]::Exists($orphanOld)) 'Aged unlocked orphan dir should be deleted'
         Assert-True ([System.IO.Directory]::Exists($orphanRecent)) 'Recent dir inside 10s safety window must survive'
@@ -704,7 +798,8 @@ try {
         $junkLockPath = Join-Path $locksDir 'corrupt-junk.json'
         [System.IO.File]::WriteAllText($junkLockPath, '{not-valid-json', $utf8NoBom)
 
-        Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        $gcJunk = Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        Assert-True $gcJunk.HasUnresolvedTestLocks 'Unparseable junk lock sets HasUnresolvedTestLocks'
         Assert-True ([System.IO.Directory]::Exists($orphanAbort1)) 'GC must abort and preserve orphan dirs when unparseable lock exists'
         Assert-True ([System.IO.File]::Exists($junkLockPath)) 'Unparseable junk lock must not be deleted'
         [System.IO.File]::Delete($junkLockPath)
@@ -712,9 +807,27 @@ try {
         # Fail-closed #2: live filename-fallback lock with missing runDir aborts directory GC
         $fallbackLiveLock = Join-Path $locksDir "$PID-$selfFt-test-11223344.json"
         [System.IO.File]::WriteAllText($fallbackLiveLock, '', $utf8NoBom)
-        Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        $gcFallback = Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        Assert-True $gcFallback.HasUnresolvedTestLocks 'Live filename-fallback lock sets HasUnresolvedTestLocks'
         Assert-True ([System.IO.Directory]::Exists($orphanAbort1)) 'GC must abort when live filename-fallback lock has null runDir'
         Assert-True ([System.IO.File]::Exists($fallbackLiveLock)) 'Live filename-fallback lock must survive'
+        [System.IO.File]::Delete($fallbackLiveLock)
+
+        # Fail-closed #3: pid <= 0 or non-numeric startFileTimeUtc never auto-pruned
+        $badPidLock = Join-Path $locksDir '0-133000000000000000-test-badpid01.json'
+        [System.IO.File]::WriteAllText($badPidLock, '{"pid":0,"startFileTimeUtc":"133000000000000000","runDir":"x"}', $utf8NoBom)
+        $gcBadPid = Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        Assert-True $gcBadPid.HasUnresolvedTestLocks 'pid <= 0 must fail closed'
+        Assert-True ([System.IO.File]::Exists($badPidLock)) 'pid <= 0 lock must never be auto-pruned'
+        Assert-True ([System.IO.Directory]::Exists($orphanAbort1)) 'pid <= 0 lock must abort dir GC'
+        [System.IO.File]::Delete($badPidLock)
+
+        $badFtLock = Join-Path $locksDir '999999-notnumeric-test-badft001.json'
+        [System.IO.File]::WriteAllText($badFtLock, '{"pid":999999,"startFileTimeUtc":"not-numeric","runDir":"x"}', $utf8NoBom)
+        $gcBadFt = Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+        Assert-True $gcBadFt.HasUnresolvedTestLocks 'Non-numeric startFileTimeUtc must fail closed'
+        Assert-True ([System.IO.File]::Exists($badFtLock)) 'Non-numeric startFileTimeUtc lock must never be auto-pruned'
+        [System.IO.File]::Delete($badFtLock)
 
         Remove-DirectoryReparseSafe -Path $orphanJunc
     }
@@ -773,11 +886,187 @@ try {
             )
             Invoke-OrderedTestCases -Cases $caseSpecs -Mode 'reverse' -Seed 1 -Salt 'inv'
             Assert-Equal ($seen -join ',') 'c3,c2,c1' 'Invoke-OrderedTestCases executes in reverse order'
+
+            # Standalone Get-OrderedTestItems persists AGY_TEST_SEED and emits [ORDER]
+            Remove-Item Env:\AGY_TEST_ORDER -ErrorAction SilentlyContinue
+            Remove-Item Env:\AGY_TEST_SEED -ErrorAction SilentlyContinue
+            $standaloneOut = @(& {
+                $null = Get-OrderedTestItems -Items @('x1', 'x2', 'x3') -Salt 'standalone'
+            } 6>&1 | ForEach-Object { $_.ToString() })
+            Assert-True (-not [string]::IsNullOrWhiteSpace($env:AGY_TEST_SEED)) 'Standalone Get-OrderedTestItems persists AGY_TEST_SEED'
+            Assert-True (($standaloneOut -join "`n") -match '\[ORDER\] Mode=shuffle Seed=\d+') 'Standalone Get-OrderedTestItems emits [ORDER]'
         }
         finally {
             if ($null -eq $savedOrder) { Remove-Item Env:\AGY_TEST_ORDER -ErrorAction SilentlyContinue } else { $env:AGY_TEST_ORDER = $savedOrder }
             if ($null -eq $savedSeed) { Remove-Item Env:\AGY_TEST_SEED -ErrorAction SilentlyContinue } else { $env:AGY_TEST_SEED = $savedSeed }
         }
+    }
+
+    Register-TestCase 'TestCliResolvers: Resolve-NodeLaunchSpec handles .cmd wrappers and direct executables' {
+        $fakeCmd = Join-Path $tempRoot 'fake-node-wrapper.cmd'
+        $fakeExe = Join-Path $tempRoot 'node-target.exe'
+        [System.IO.File]::WriteAllText($fakeExe, 'exe')
+        [System.IO.File]::WriteAllText($fakeCmd, "@echo off`r`nset FOO_FLAG=bar`r`n`"$fakeExe`" %*`r`n")
+        $spec = Resolve-NodeLaunchSpec -NodePath $fakeCmd
+        Assert-Equal $spec.FilePath $fakeExe 'Extracts underlying exe from .cmd wrapper'
+        Assert-True (-not $spec.UseCmd) 'Direct exe launch avoids cmd.exe'
+        Assert-Equal $spec.Env['FOO_FLAG'] 'bar' 'Captures set env var from .cmd wrapper'
+
+        $directSpec = Resolve-NodeLaunchSpec -NodePath $fakeExe
+        Assert-Equal $directSpec.FilePath $fakeExe 'Direct exe passes through'
+    }
+
+    Register-TestCase 'checkSyntax.mjs: checks every JS/MJS file concurrently and reports errors' {
+        $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+        $checkSyntaxPath = Join-Path $repoRoot 'test\checkSyntax.mjs'
+        $synDir = Join-Path $tempRoot 'syntax_probe'
+        [void][System.IO.Directory]::CreateDirectory($synDir)
+        $goodJs = Join-Path $synDir '01_good.mjs'
+        $badJs = Join-Path $synDir '02_bad.mjs'
+        [System.IO.File]::WriteAllText($goodJs, "export const ok = 1;`n")
+        [System.IO.File]::WriteAllText($badJs, "export const broken = ;`n")
+
+        $passRes = Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments @($checkSyntaxPath, $goodJs)
+        Assert-Equal $passRes.ExitCode 0 'Valid JS passes checkSyntax.mjs'
+
+        $failRes = Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments @($checkSyntaxPath, $goodJs, $badJs, '--json')
+        Assert-True ($failRes.ExitCode -ne 0) 'Second broken file fails checkSyntax.mjs'
+        $errItems = @($failRes.Stdout | ConvertFrom-Json)
+        Assert-Equal $errItems.Count 1 'Reports exact broken file'
+        Assert-True ($errItems[0].file -like '*02_bad.mjs') 'Broken filename matches'
+    }
+
+    Register-TestCase 'Invoke-RepoEncodingAndDocsCheck.ps1: enforces BOM, manifest parity, and DOCS_STYLE.md hygiene' {
+        $gateScript = Join-Path $repoRoot 'test\Invoke-RepoEncodingAndDocsCheck.ps1'
+        $psExe = Join-Path $PSHOME 'powershell.exe'
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+        $miniRepo = Join-Path $tempRoot 'mini_plugin_docs'
+        foreach ($d in @('docs', 'sidecars\demo')) {
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $miniRepo $d))
+        }
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'plugin.json'), '{"id":"mini","version":"1.0.0"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\package.json'), '{"name":"demo","type":"module","version":"1.0.0"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{},"ui_config":{"views":[{"entrypoint":"SIDECAR_UI_ENTRYPOINT_AUX_PANE"}]}}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md).`n", $utf8NoBom)
+        $goodReadme = @(
+            '# Mini',
+            '## Overview', 'Clean overview text.',
+            '## Quick Start / Install', 'Install steps.',
+            '## Usage', 'Usage text.',
+            '## Configuration / Env Vars', 'Env vars.',
+            '## Testing', 'See [architecture](docs/ARCH.md).',
+            '## Troubleshooting', 'Troubleshooting.',
+            '## Uninstall', 'Uninstall.',
+            '## License', 'MIT.'
+        ) -join "`n"
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'README.md'), "$goodReadme`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'run.ps1'), "Write-Host 'ok'`r`n", $utf8Bom)
+
+        $invokeIsolatedPsScript = {
+            param([string]$ScriptPath, [hashtable]$Params)
+            $ps = [System.Management.Automation.PowerShell]::Create()
+            try {
+                $null = $ps.AddScript({
+                    param($PathToRun, $NamedParams)
+                    $global:LASTEXITCODE = 0
+                    & $PathToRun @NamedParams
+                }).AddArgument($ScriptPath).AddArgument($Params)
+                $out = @($ps.Invoke() | ForEach-Object { $_.ToString() })
+                $errs = @($ps.Streams.Error | ForEach-Object { $_.Exception.Message })
+                $info = @($ps.Streams.Information | ForEach-Object { $_.ToString() })
+                $exitVar = $ps.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+                $ec = if ($null -ne $exitVar) { [int]$exitVar } else { 0 }
+                if ($errs.Count -gt 0 -and $ec -eq 0) { $ec = 1 }
+                return [pscustomobject]@{
+                    ExitCode = $ec
+                    Output   = (($out + $info + $errs) -join "`n")
+                }
+            }
+            finally {
+                $ps.Dispose()
+            }
+        }
+
+        $okRes = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot        = $miniRepo
+            SkipNodeCheck   = $true
+            SkipPythonCheck = $true
+            Quiet           = $true
+        }
+        Assert-Equal $okRes.ExitCode 0 ("Clean mini repo should pass encoding/docs gate: $($okRes.Output)")
+
+        # Broken relative link + stale timing + machine path + extra forbidden token
+        $badMd = Join-Path $miniRepo 'docs\BAD.md'
+        [System.IO.File]::WriteAllText($badMd, "# Bad`nSee [missing](docs/nope.md) and C:\Users\someone\repo and SecretToken. Typically finishes in ~60 s.`n", $utf8NoBom)
+        $badRes = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot                = $miniRepo
+            SkipNodeCheck           = $true
+            SkipPythonCheck         = $true
+            ExtraForbiddenDocTokens = @('SecretToken')
+        }
+        Assert-True ($badRes.ExitCode -ne 0) 'Defective docs must fail Invoke-RepoEncodingAndDocsCheck'
+        Assert-True ($badRes.Output -match 'broken relative link') 'Broken relative link detected'
+        Assert-True ($badRes.Output -match 'hardcoded machine user path') 'Machine user path detected'
+        Assert-True ($badRes.Output -match 'forbidden token') 'ExtraForbiddenDocTokens detected'
+        Assert-True ($badRes.Output -match 'stale runtime timing claim') 'Stale timing claim detected'
+        [System.IO.File]::Delete($badMd)
+    }
+
+    Register-TestCase 'Invoke-PluginLint.ps1 & TestRunnerCore.ps1: lint driver and PASS/FAIL/SKIP suite matrix' {
+        $lintScript = Join-Path $repoRoot 'test\Invoke-PluginLint.ps1'
+        $lintProbe = Join-Path $tempRoot 'lint_probe'
+        [void][System.IO.Directory]::CreateDirectory($lintProbe)
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        [System.IO.File]::WriteAllText((Join-Path $lintProbe 'clean.ps1'), "Write-Output 'ok'`r`n", $utf8Bom)
+
+        $psLint = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $null = $psLint.AddScript({
+                param($PathToRun, $NamedParams)
+                $global:LASTEXITCODE = 0
+                & $PathToRun @NamedParams
+            }).AddArgument($lintScript).AddArgument(@{
+                RepoRoot          = $lintProbe
+                PsaSettingsPath   = (Join-Path $repoRoot 'lint\PSScriptAnalyzerSettings.psd1')
+                EslintConfig      = (Join-Path $repoRoot 'lint\eslint.config.mjs')
+                AllowMissingTools = $true
+            })
+            $null = $psLint.Invoke()
+            $lintErrs = @($psLint.Streams.Error | ForEach-Object { $_.Exception.Message })
+            $lintEcVar = $psLint.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+            $lintEc = if ($null -ne $lintEcVar) { [int]$lintEcVar } else { 0 }
+            if ($lintErrs.Count -gt 0 -and $lintEc -eq 0) { $lintEc = 1 }
+            Assert-Equal $lintEc 0 ("Clean lint probe should pass: $($lintErrs -join ' ')")
+        }
+        finally {
+            $psLint.Dispose()
+        }
+
+        # Matrix runner PASS / SKIP / FAIL propagation
+        $matDir = Join-Path $tempRoot 'matrix_probe'
+        [void][System.IO.Directory]::CreateDirectory($matDir)
+
+        $matOut = Invoke-AgyTestSuiteMatrix `
+            -Suites @(
+                [pscustomobject]@{ Name = 'S_Pass'; Kind = 'custom'; FilePath = 'cmd.exe'; Arguments = @('/d', '/c', 'echo [PASS] ok & exit 0'); Weight = 30; CiSafe = $true },
+                [pscustomobject]@{ Name = 'S_Skip'; Kind = 'custom'; FilePath = 'cmd.exe'; Arguments = @('/d', '/c', 'echo [SKIP] skipped locally & exit 0'); Weight = 20; CiSafe = $true },
+                [pscustomobject]@{ Name = 'S_Fail'; Kind = 'custom'; FilePath = 'cmd.exe'; Arguments = @('/d', '/c', 'echo [FAIL] boom & exit 1'); Weight = 10; CiSafe = $true }
+            ) `
+            -ProjectName 'MatrixProbe' `
+            -RepoRoot $matDir `
+            -NoRamTemp `
+            -SkipRamScratch `
+            -Order 'canonical' `
+            -OrderExplicit `
+            -OrderSeed 1 `
+            -SeedExplicit `
+            -QuietPass
+
+        Assert-Equal $matOut.Summary.TotalPassed 1 'Matrix reports 1 PASS'
+        Assert-Equal $matOut.Summary.TotalSkipped 1 'Matrix reports 1 SKIP'
+        Assert-Equal $matOut.Summary.TotalFailed 1 'Matrix reports 1 FAIL'
     }
 
     Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommon' -InvokeCase {

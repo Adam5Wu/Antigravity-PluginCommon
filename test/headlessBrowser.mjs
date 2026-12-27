@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const DEFAULT_VIEWPORT = { width: 420, height: 800 };
+let failureArtifactSeq = 0;
 
 const KEY_DEFS = {
   Enter: { code: 'Enter', key: 'Enter', vk: 13 },
@@ -279,7 +280,13 @@ function createCdpConnection(wsUrl, timeoutMs) {
               rejCmd(new Error(`CDP command timed out after ${cmdTimeoutMs}ms: ${method}`));
             }, cmdTimeoutMs);
             pending.set(id, { resolve: resCmd, reject: rejCmd, timer });
-            ws.send(JSON.stringify(payload));
+            try {
+              ws.send(JSON.stringify(payload));
+            } catch (err) {
+              pending.delete(id);
+              clearTimeout(timer);
+              rejCmd(err);
+            }
           });
         },
         on(method, handler) {
@@ -479,34 +486,59 @@ class BrowserPage {
     });
   }
 
-  #waitForLoad(timeoutMs) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+  #createLoadWaiter(timeoutMs) {
+    let settled = false;
+    let timer = null;
+    let onLoad = null;
+    const promise = new Promise((resolve, reject) => {
+      onLoad = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#loadWaiters.delete(onLoad);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         this.#loadWaiters.delete(onLoad);
         reject(new Error(`Timed out waiting for page load event after ${timeoutMs}ms`));
       }, timeoutMs);
-      const onLoad = () => {
-        clearTimeout(timer);
-        resolve();
-      };
       this.#loadWaiters.add(onLoad);
     });
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (onLoad) this.#loadWaiters.delete(onLoad);
+    };
+    return { promise, cancel };
   }
 
   async goto(url, { timeoutMs = 12000 } = {}) {
-    const loadPromise = this.#waitForLoad(timeoutMs);
-    const nav = await this.#send('Page.navigate', { url }, timeoutMs);
-    if (nav.errorText) {
-      throw new Error(`Navigation to ${url} failed: ${nav.errorText}`);
+    const load = this.#createLoadWaiter(timeoutMs);
+    try {
+      const nav = await this.#send('Page.navigate', { url }, timeoutMs);
+      if (nav.errorText) {
+        throw new Error(`Navigation to ${url} failed: ${nav.errorText}`);
+      }
+      await load.promise;
+    } catch (err) {
+      load.cancel();
+      throw err;
     }
-    await loadPromise;
     await sleep(40);
   }
 
   async reload({ timeoutMs = 12000 } = {}) {
-    const loadPromise = this.#waitForLoad(timeoutMs);
-    await this.#send('Page.reload', { ignoreCache: false }, timeoutMs);
-    await loadPromise;
+    const load = this.#createLoadWaiter(timeoutMs);
+    try {
+      await this.#send('Page.reload', { ignoreCache: false }, timeoutMs);
+      await load.promise;
+    } catch (err) {
+      load.cancel();
+      throw err;
+    }
     await sleep(40);
   }
 
@@ -531,22 +563,7 @@ class BrowserPage {
   }
 
   async waitFor(fn, { args = [], timeoutMs = 8000, pollMs = 30, message = '' } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastError = null;
-    while (Date.now() <= deadline) {
-      try {
-        const val = await this.evaluate(fn, ...args);
-        if (val) return val;
-        lastError = null;
-      } catch (err) {
-        lastError = err;
-      }
-      await sleep(pollMs);
-    }
-    const suffix = lastError ? ` (last error: ${lastError.message})` : '';
-    throw new Error(
-      `Timed out after ${timeoutMs}ms waiting for condition${message ? `: ${message}` : ''}${suffix}`,
-    );
+    return waitUntil(() => this.evaluate(fn, ...args), { timeoutMs, pollMs, message });
   }
 
   async waitForSelector(selector, { visible = true, timeoutMs = 8000 } = {}) {
@@ -771,31 +788,46 @@ class BrowserPage {
     await sleep(15);
   }
 
-  async selectOption(selector, value) {
-    await this.waitForSelector(selector, { visible: true, timeoutMs: 8000 });
+  async #setSelectOption(selector, value, { visible = true, requireEnabled = true, requireMatch = true } = {}) {
+    await this.waitForSelector(selector, { visible, timeoutMs: 8000 });
     const res = await this.evaluate(
-      (sel, val) => {
+      (sel, val, mustBeEnabled, mustMatchOption) => {
         const el = document.querySelector(sel);
         if (!el) return { ok: false, reason: `Select not found: ${sel}` };
-        if (el.disabled) return { ok: false, reason: `Select is disabled: ${sel}` };
+        if (mustBeEnabled && el.disabled) return { ok: false, reason: `Select is disabled: ${sel}` };
         const strVal = String(val);
-        const match = Array.from(el.options || []).find((opt) => opt.value === strVal);
-        if (!match) {
-          return {
-            ok: false,
-            reason: `Option "${strVal}" not found in ${sel} (available: ${Array.from(el.options || []).map((o) => o.value).join(', ')})`,
-          };
+        if (mustMatchOption) {
+          const match = Array.from(el.options || []).find((opt) => opt.value === strVal);
+          if (!match) {
+            return {
+              ok: false,
+              reason: `Option "${strVal}" not found in ${sel} (available: ${Array.from(el.options || []).map((o) => o.value).join(', ')})`,
+            };
+          }
         }
         el.value = strVal;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (el.value !== strVal) {
+          return { ok: false, reason: `Failed to set select value '${strVal}' on ${sel}` };
+        }
         return { ok: true };
       },
       selector,
       value,
+      requireEnabled,
+      requireMatch,
     );
     if (!res?.ok) throw new Error(res?.reason || `Failed to select ${value} in ${selector}`);
     await sleep(15);
+  }
+
+  async selectOption(selector, value) {
+    await this.#setSelectOption(selector, value, {
+      visible: true,
+      requireEnabled: true,
+      requireMatch: true,
+    });
   }
 
   async setChecked(selector, checked) {
@@ -925,30 +957,18 @@ class BrowserPage {
   }
 
   async setSelectValue(selector, value) {
-    await this.waitForSelector(selector, { visible: false, timeoutMs: 8000 });
-    const ok = await this.evaluate(
-      (sel, val) => {
-        const el = document.querySelector(sel);
-        if (!el) return false;
-        el.value = String(val);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return el.value === String(val);
-      },
-      selector,
-      value,
-    );
-    if (!ok) {
-      throw new Error(`Failed to set select value '${value}' on ${selector}`);
-    }
-    await sleep(15);
+    await this.#setSelectOption(selector, value, {
+      visible: false,
+      requireEnabled: false,
+      requireMatch: false,
+    });
   }
 
-  async clickTwoClickArm(selector, { guardMs = 300, timeoutMs = 8000 } = {}) {
+  async clickTwoClickArm(selector, { guardMs = 300, timeoutMs = 8000, armedClass = 'armed' } = {}) {
     await this.click(selector);
     await this.waitFor(
-      (sel) => Boolean(document.querySelector(sel)?.classList.contains('armed')),
-      { args: [selector], timeoutMs, message: `${selector} armed on first click` },
+      (sel, cls) => Boolean(document.querySelector(sel)?.classList.contains(cls)),
+      { args: [selector, armedClass], timeoutMs, message: `${selector} ${armedClass} on first click` },
     );
     await sleep(guardMs);
     await this.click(selector);
@@ -1125,7 +1145,8 @@ class BrowserPage {
       process.env.AGY_BROWSER_ARTIFACT_DIR ||
       path.join(os.tmpdir(), 'agy-browser-failures');
     fs.mkdirSync(targetDir, { recursive: true });
-    const stem = sanitizeFileStem(testName);
+    failureArtifactSeq += 1;
+    const stem = `${sanitizeFileStem(testName)}-${process.pid}-${Date.now()}-${failureArtifactSeq}`;
     const written = {};
     try {
       const shot = await this.#send('Page.captureScreenshot', { format: 'png' }, 8000);
@@ -1226,40 +1247,40 @@ export async function launchBrowser({
   ];
 
   const proc = spawn(exe, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
-  });
-
-  const wsUrl = await new Promise((resolve, reject) => {
-    let stderrBuf = '';
-    let settled = false;
-    const finish = (err, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (err) reject(err);
-      else resolve(val);
-    };
-    const timer = setTimeout(() => {
-      killProcessTree(proc);
-      finish(new Error(`Timed out waiting for Chromium DevTools endpoint after ${timeoutMs}ms.\n${stderrBuf}`));
-    }, timeoutMs);
-
-    proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
-      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\r\n]+)/);
-      if (match) {
-        finish(null, match[1]);
-      }
-    });
-    proc.on('error', (err) => finish(err));
-    proc.on('exit', (code, signal) => {
-      finish(new Error(`Chromium exited before DevTools ready (code=${code}, signal=${signal}).\n${stderrBuf}`));
-    });
   });
 
   let cdp;
   try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      let stderrBuf = '';
+      let settled = false;
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve(val);
+      };
+      const timer = setTimeout(() => {
+        killProcessTree(proc);
+        finish(new Error(`Timed out waiting for Chromium DevTools endpoint after ${timeoutMs}ms.\n${stderrBuf}`));
+      }, timeoutMs);
+
+      proc.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\r\n]+)/);
+        if (match) {
+          finish(null, match[1]);
+        }
+      });
+      proc.on('error', (err) => finish(err));
+      proc.on('exit', (code, signal) => {
+        finish(new Error(`Chromium exited before DevTools ready (code=${code}, signal=${signal}).\n${stderrBuf}`));
+      });
+    });
+
     cdp = await createCdpConnection(wsUrl, timeoutMs);
   } catch (err) {
     killProcessTree(proc);

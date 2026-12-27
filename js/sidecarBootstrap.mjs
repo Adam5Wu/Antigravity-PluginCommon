@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getAntigravityAppDataDir } from './dataDir.mjs';
 
 function resolvePathForComparison(targetPath) {
   const resolved = path.resolve(targetPath);
@@ -87,10 +89,80 @@ export function registerShutdownHandlers(onShutdown, { signals = ['SIGINT', 'SIG
   };
 }
 
+export async function loadSidecarSdk({
+  env = process.env,
+  homeDir = os.homedir(),
+  importFn = null,
+} = {}) {
+  const doImport = typeof importFn === 'function' ? importFn : (specifier) => import(specifier);
+  try {
+    return await doImport('sidecar_sdk');
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND' && err?.code !== 'MODULE_NOT_FOUND') {
+      throw err;
+    }
+    const candidates = [
+      path.join(getAntigravityAppDataDir({ env, homeDir }), 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs'),
+      path.join(homeDir, '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'index.mjs'),
+    ];
+    const seen = new Set();
+    for (const fallbackSdk of candidates) {
+      const resolved = path.resolve(fallbackSdk);
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      if (fs.existsSync(resolved)) {
+        return await doImport(pathToFileURL(resolved).href);
+      }
+    }
+    throw err;
+  }
+}
+
+export async function constructSidecarApp({
+  SidecarApp = null,
+  webPort = undefined,
+  uiToken = undefined,
+  env = process.env,
+  homeDir = os.homedir(),
+  importFn = null,
+  sdkLoader = loadSidecarSdk,
+} = {}) {
+  const SidecarAppCtor = SidecarApp || (await sdkLoader({ env, homeDir, importFn })).SidecarApp;
+  if (typeof SidecarAppCtor !== 'function') {
+    throw new TypeError('constructSidecarApp could not resolve a SidecarApp constructor.');
+  }
+  const hasWebPort = webPort !== undefined && webPort !== null;
+  const hasUiToken = uiToken !== undefined && uiToken !== null;
+  if (!hasWebPort && !hasUiToken) {
+    return new SidecarAppCtor();
+  }
+
+  const keys = [
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_SIDECAR_WEB_PORT',
+    'ANTIGRAVITY_SIDECAR_UI_TOKEN',
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, env[k]]));
+  try {
+    env.ANTIGRAVITY_LS_ADDRESS ||= '127.0.0.1:1';
+    env.ANTIGRAVITY_CSRF_TOKEN ||= 'sidecar-local';
+    if (hasWebPort) env.ANTIGRAVITY_SIDECAR_WEB_PORT = String(webPort);
+    if (hasUiToken) env.ANTIGRAVITY_SIDECAR_UI_TOKEN = String(uiToken);
+    return new SidecarAppCtor();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+  }
+}
+
 export function createSidecarApp({
   createApp,
   registerRoutes = null,
   onStart = null,
+  onServer = null,
   onShutdown = null,
   cleanup = null,
   logger = console,
@@ -142,11 +214,15 @@ export function createSidecarApp({
       if (typeof onStart === 'function') {
         await onStart(app, options);
       }
+      let server = null;
       if (typeof app?.run === 'function' && options.autoRun !== false) {
-        await app.run();
+        server = await app.run();
+        if (typeof onServer === 'function') {
+          await onServer(server, app, options);
+        }
       }
 
-      return { app, stop };
+      return { app, server, stop };
     },
   };
 }

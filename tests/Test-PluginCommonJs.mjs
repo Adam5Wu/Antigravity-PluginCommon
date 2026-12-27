@@ -6,9 +6,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
+  constructSidecarApp,
   createSidecarApp,
   isEntrypoint,
   jsonError,
+  loadSidecarSdk,
   registerShutdownHandlers,
 } from '../js/sidecarBootstrap.mjs';
 import {
@@ -34,6 +36,17 @@ import {
   resolveTestOrder,
   runOrderedSubtests,
 } from '../test/orderGuard.mjs';
+import {
+  apiFetch,
+  apiJson,
+  apiPost,
+  apiPostJson,
+} from '../ui/sidecarClient.js';
+import {
+  initThemeSync,
+  observeThemeScheme,
+  syncThemeScheme,
+} from '../ui/themeSync.js';
 import { TwoClickArmController } from '../ui/twoClickArm.js';
 
 function makeTempDir(prefix) {
@@ -90,28 +103,135 @@ const jsUnitCases = [
   });
 
   const events = [];
+  let onServerArgs = null;
+  const mockServer = { address: () => ({ port: 43210 }) };
   const lifecycle = createSidecarApp({
     createApp: () => ({
-      run: () => events.push('run'),
+      run: () => {
+        events.push('run');
+        return mockServer;
+      },
       stop: () => events.push('app.stop'),
     }),
     registerRoutes: () => events.push('routes'),
     onStart: () => events.push('onStart'),
+    onServer: (server, app) => {
+      events.push('onServer');
+      onServerArgs = { server, app };
+    },
     onShutdown: () => events.push('onShutdown'),
     cleanup: () => events.push('cleanup'),
   });
 
   assert.deepEqual(events, []);
-  const { stop } = await lifecycle.start();
-  assert.deepEqual(events, ['routes', 'onStart', 'run']);
+  const { app, server, stop } = await lifecycle.start();
+  assert.deepEqual(events, ['routes', 'onStart', 'run', 'onServer']);
+  assert.equal(server, mockServer);
+  assert.equal(onServerArgs.server, mockServer);
+  assert.equal(onServerArgs.app, app);
 
   await stop('test');
   await stop('test-repeat');
-  assert.deepEqual(events, ['routes', 'onStart', 'run', 'onShutdown', 'cleanup', 'app.stop']);
+  assert.deepEqual(events, ['routes', 'onStart', 'run', 'onServer', 'onShutdown', 'cleanup', 'app.stop']);
+
+  const noAutoRun = await lifecycle.start({ autoRun: false });
+  assert.equal(noAutoRun.server, null);
+  await noAutoRun.stop('cleanup');
 
   const detach = registerShutdownHandlers(() => {});
   assert.equal(typeof detach, 'function');
   detach();
+    },
+  },
+  {
+    name: 'sidecarBootstrap: loadSidecarSdk and constructSidecarApp env scoping & fallback',
+    fn: async () => {
+  const tmpAppData = makeTempDir('pc_sdk_');
+  try {
+    const sdkDir = path.join(tmpAppData, 'lib', 'node_modules', 'sidecar_sdk');
+    fs.mkdirSync(sdkDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sdkDir, 'index.mjs'),
+      'export class SidecarApp {}\nexport class Response {}\n',
+      'utf8'
+    );
+
+    const notFoundErr = Object.assign(new Error('Cannot find package sidecar_sdk'), {
+      code: 'ERR_MODULE_NOT_FOUND',
+    });
+    const loadedFallback = await loadSidecarSdk({
+      env: { ANTIGRAVITY_APP_DATA_DIR: tmpAppData },
+      homeDir: tmpAppData,
+      importFn: async (spec) => {
+        if (spec === 'sidecar_sdk') throw notFoundErr;
+        return import(spec);
+      },
+    });
+    assert.equal(typeof loadedFallback.SidecarApp, 'function');
+    assert.equal(typeof loadedFallback.Response, 'function');
+
+    await assert.rejects(
+      () =>
+        loadSidecarSdk({
+          env: { ANTIGRAVITY_APP_DATA_DIR: tmpAppData },
+          homeDir: tmpAppData,
+          importFn: async () => {
+            throw new SyntaxError('boom');
+          },
+        }),
+      /boom/
+    );
+
+    const fakeEnv = {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '1111',
+    };
+    let seenInsideCtor = null;
+    class FakeSidecarApp {
+      constructor() {
+        seenInsideCtor = { ...fakeEnv };
+      }
+    }
+    const built = await constructSidecarApp({
+      SidecarApp: FakeSidecarApp,
+      webPort: 0,
+      uiToken: 'tok-123',
+      env: fakeEnv,
+    });
+    assert.ok(built instanceof FakeSidecarApp);
+    assert.deepEqual(seenInsideCtor, {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
+      ANTIGRAVITY_CSRF_TOKEN: 'sidecar-local',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '0',
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: 'tok-123',
+    });
+    assert.deepEqual(fakeEnv, {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '1111',
+    });
+
+    class ThrowingSidecarApp {
+      constructor() {
+        throw new Error('ctor failed');
+      }
+    }
+    await assert.rejects(
+      () =>
+        constructSidecarApp({
+          SidecarApp: ThrowingSidecarApp,
+          webPort: 8080,
+          uiToken: 'tok-err',
+          env: fakeEnv,
+        }),
+      /ctor failed/
+    );
+    assert.deepEqual(fakeEnv, {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:9999',
+      ANTIGRAVITY_SIDECAR_WEB_PORT: '1111',
+    });
+  } finally {
+    deleteDirectorySafeSync(tmpAppData);
+  }
     },
   },
   {
@@ -212,15 +332,18 @@ const jsUnitCases = [
   {
     name: 'elevatedClient: exit codes, encodeProvisionerWireArgs, and SSE IPC request',
     fn: async () => {
-  assert.equal(ELEVATED_EXIT_CODES[0], 'OK');
-  assert.equal(ELEVATED_EXIT_CODES[1201], 'CANCELLED');
-  assert.equal(ELEVATED_EXIT_CODES[1202], 'PREFLIGHT_FAILED');
-  assert.equal(ELEVATED_EXIT_CODES[1203], 'INVALID_REQUEST');
-  assert.equal(ELEVATED_EXIT_CODES[1204], 'RUNNER_UNAVAILABLE');
-  assert.equal(ELEVATED_EXIT_CODES[1205], 'EXECUTION_FAILED');
-  assert.equal(ELEVATED_EXIT_CODES[1206], 'TIMEOUT');
-  assert.equal(ELEVATED_EXIT_CODES[1207], 'BROKER_BUSY');
-  assert.equal(ELEVATED_EXIT_CODES[1460], 'UAC_TIMEOUT');
+  assert.deepEqual(ELEVATED_EXIT_CODES, {
+    0: 'OK',
+    1201: 'CANCELLED',
+    1202: 'SESSION_NOT_INTERACTIVE',
+    1203: 'SIDECAR_UNAVAILABLE',
+    1204: 'RUNNER_UNAVAILABLE',
+    1205: 'SHA256_MISMATCH',
+    1206: 'INVALID_ARGS',
+    1207: 'KILLED',
+    1223: 'UAC_CANCELLED',
+    1460: 'TIMEOUT_CLICK1',
+  });
 
   assert.deepEqual(
     encodeProvisionerWireArgs({
@@ -295,12 +418,141 @@ const jsUnitCases = [
 
     assert.equal(capturedReq.url, 'http://127.0.0.1:45123/ipc/requests');
     assert.equal(capturedReq.init.headers.Authorization, 'Bearer tok-xyz');
-    assert.equal(capturedReq.body.protocolVersion, 1);
+    assert.equal(capturedReq.body.protocolVersion, 2);
     assert.equal(capturedReq.body.callerPlugin, 'cached-ram-build');
+    assert.equal(Object.hasOwn(capturedReq.body, 'script'), true);
+    assert.equal(capturedReq.body.script, 'Write-Output "hi"');
     assert.equal(res.ok, true);
+    assert.equal(res.outcome, 'COMPLETED');
     assert.equal(res.exitCode, 0);
     assert.deepEqual(res.stdoutLines, ['line one', 'line two']);
     assert.equal(seenEvents.length, 3);
+
+    // FilePath mode must send protocolVersion: 2 and omit the script property completely
+    const filePathClient = createElevatedIpcClient({
+      dataDirResolver: () => tmpBrokerDir,
+      callerPlugin: 'elevated-exec',
+      fetchImpl: mockFetch,
+    });
+    const fpRes = await filePathClient.request({
+      mode: 'FilePath',
+      script: 'should-be-omitted',
+      args: ['/c', 'echo hi'],
+      workDir: tmpBrokerDir,
+      reason: 'FilePath unit test',
+      targetMeta: { originalPath: 'C:\\Windows\\System32\\cmd.exe', canonicalPath: 'C:\\Windows\\System32\\cmd.exe' },
+    });
+    assert.equal(capturedReq.body.protocolVersion, 2);
+    assert.equal(capturedReq.body.mode, 'FilePath');
+    assert.equal(Object.hasOwn(capturedReq.body, 'script'), false);
+    assert.equal('script' in capturedReq.body, false);
+    assert.equal(fpRes.ok, true);
+
+    // Truncated SSE EOF without outcome/done event must fail closed with 1203 SIDECAR_UNAVAILABLE
+    const truncatedClient = createElevatedIpcClient({
+      dataDirResolver: () => tmpBrokerDir,
+      callerPlugin: 'cached-ram-build',
+      fetchImpl: async () =>
+        new Response(
+          [
+            'event: pending',
+            'data: {"state":"AWAITING_CLICK1"}',
+            '',
+            'event: stdout',
+            'data: {"text":"partial output"}',
+            '',
+          ].join('\n'),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+        ),
+    });
+    const truncRes = await truncatedClient.request({
+      mode: 'ScriptText',
+      script: 'Write-Output 1',
+      workDir: tmpBrokerDir,
+      reason: 'Truncated SSE test',
+    });
+    assert.deepEqual(truncRes, {
+      ok: false,
+      outcome: 'SIDECAR_UNAVAILABLE',
+      exitCode: 1203,
+      message: 'IPC SSE stream ended before receiving an outcome event.',
+      stdoutLines: ['partial output'],
+      stderrLines: [],
+    });
+
+    // Non-streaming resp.text() fallback EOF without outcome also fails closed with 1203
+    const truncatedTextClient = createElevatedIpcClient({
+      dataDirResolver: () => tmpBrokerDir,
+      callerPlugin: 'cached-ram-build',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: null,
+        text: async () => 'event: stderr\ndata: {"text":"oops"}\n\n',
+      }),
+    });
+    const truncTextRes = await truncatedTextClient.request({
+      mode: 'ScriptText',
+      script: 'Write-Output 1',
+      workDir: tmpBrokerDir,
+      reason: 'Truncated SSE text fallback test',
+    });
+    assert.equal(truncTextRes.ok, false);
+    assert.equal(truncTextRes.outcome, 'SIDECAR_UNAVAILABLE');
+    assert.equal(truncTextRes.exitCode, 1203);
+    assert.deepEqual(truncTextRes.stderrLines, ['oops']);
+
+    // Malformed / empty / non-object outcome or done SSE payloads must fail closed with 1203 SIDECAR_UNAVAILABLE
+    for (const badSse of [
+      'event: outcome\ndata: {corrupt_json\n\n',
+      'event: done\ndata: {bad\n\n',
+      'event: outcome\ndata: {}\n\n',
+      'event: outcome\ndata: "oops"\n\n',
+      'event: outcome\ndata: []\n\n',
+      'event: outcome\ndata: {"outcome":"   ","exitCode":null}\n\n',
+      'event: outcome\ndata: {"outcome":"COMPLETED","exitCode":"0"}\n\n',
+    ]) {
+      const badClient = createElevatedIpcClient({
+        dataDirResolver: () => tmpBrokerDir,
+        callerPlugin: 'cached-ram-build',
+        fetchImpl: async () =>
+          new Response(badSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+      });
+      const badRes = await badClient.request({
+        mode: 'ScriptText',
+        script: 'Write-Output 1',
+        workDir: tmpBrokerDir,
+        reason: 'Malformed outcome SSE test',
+      });
+      assert.equal(badRes.ok, false, `Expected ok=false for ${JSON.stringify(badSse)}`);
+      assert.equal(badRes.outcome, 'SIDECAR_UNAVAILABLE', `Expected SIDECAR_UNAVAILABLE for ${JSON.stringify(badSse)}`);
+      assert.equal(badRes.exitCode, 1203, `Expected exitCode=1203 for ${JSON.stringify(badSse)}`);
+    }
+
+    // Valid non-COMPLETED outcome without exitCode must never default exitCode to 0
+    const failedNoCodeClient = createElevatedIpcClient({
+      dataDirResolver: () => tmpBrokerDir,
+      callerPlugin: 'cached-ram-build',
+      fetchImpl: async () =>
+        new Response('event: outcome\ndata: {"outcome":"FAILED","message":"boom"}\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+    });
+    const failedNoCodeRes = await failedNoCodeClient.request({
+      mode: 'ScriptText',
+      script: 'Write-Output 1',
+      workDir: tmpBrokerDir,
+      reason: 'Non-COMPLETED without exitCode test',
+    });
+    assert.equal(failedNoCodeRes.ok, false);
+    assert.equal(failedNoCodeRes.outcome, 'FAILED');
+    assert.notEqual(failedNoCodeRes.exitCode, 0);
+    assert.equal(failedNoCodeRes.exitCode, 1203);
+    assert.equal(failedNoCodeRes.message, 'boom');
   } finally {
     deleteDirectorySafeSync(tmpBrokerDir);
   }
@@ -386,6 +638,249 @@ const jsUnitCases = [
     ['arm', 'd1', null],
     ['cancel', 'd1', 'destroy'],
   ]);
+    },
+  },
+  {
+    name: 'ui/sidecarClient: preserves CRB error attachment, ESP env/ok=false, and ZW signal/malformed JSON',
+    fn: async () => {
+      const calls = [];
+      const sidecarEnv = {
+        window: {
+          sidecar: {
+            fetch: async (url, opts) => {
+              calls.push({ via: 'sidecar', url, opts });
+              return { ok: true, status: 200, json: async () => ({ ok: true, items: [1] }) };
+            },
+          },
+        },
+      };
+      const okRes = await apiPost('/api/state', { seq: 1 }, undefined, sidecarEnv);
+      assert.deepEqual(okRes, { ok: true, items: [1] });
+      assert.equal(calls[0].via, 'sidecar');
+      assert.equal(calls[0].opts.method, 'POST');
+      assert.equal(calls[0].opts.body, '{"seq":1}');
+
+      const fetchEnv = {
+        Headers,
+        fetch: async (url, opts) => {
+          calls.push({ via: 'fetch', url, opts });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        },
+      };
+      await apiFetch('/api/ping', { method: 'POST', body: '{}' }, fetchEnv);
+      assert.equal(calls[1].via, 'fetch');
+      assert.equal(calls[1].opts.headers.get('Content-Type'), 'application/json');
+
+      // Signal pass-through both as AbortSignal (CRB/EE) and as { signal } (ZW)
+      const ac = new AbortController();
+      await apiPostJson('/api/crb', { a: 1 }, ac.signal, fetchEnv);
+      assert.equal(calls[2].opts.signal, ac.signal);
+      await apiPost('/api/zw', { b: 2 }, { signal: ac.signal }, fetchEnv);
+      assert.equal(calls[3].opts.signal, ac.signal);
+
+      // CRB error metadata attachment on !res.ok
+      const crbErrEnv = {
+        Headers,
+        fetch: async () => ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            ok: false,
+            error: 'Untrusted archive',
+            code: 'AIM_TRUST_REQUIRED',
+            trust: { status: 'unpinned' },
+            resolutionPlan: { options: ['a'] },
+            migrationPlan: { mode: 'OnDisk' },
+            state: { seq: 9 },
+          }),
+        }),
+      };
+      await assert.rejects(
+        () => apiPostJson('/api/action', { action: 'install' }, undefined, crbErrEnv),
+        (err) =>
+          err.message === 'Untrusted archive' &&
+          err.httpStatus === 409 &&
+          err.code === 'AIM_TRUST_REQUIRED' &&
+          err.trust?.status === 'unpinned' &&
+          err.resolutionPlan?.options?.[0] === 'a' &&
+          err.migrationPlan?.mode === 'OnDisk' &&
+          err.state?.seq === 9
+      );
+
+      // ESP HTTP 200 with ok: false throws by default, and respects throwOnOkFalse: false
+      const okFalseEnv = {
+        Headers,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, error: 'Port leased', code: 'LEASED' }),
+        }),
+      };
+      await assert.rejects(
+        () => apiPost('/api/action', {}, {}, okFalseEnv),
+        (err) => err.message === 'Port leased' && err.httpStatus === 200 && err.code === 'LEASED'
+      );
+      const rawOkFalse = await apiJson(
+        '/api/action',
+        { method: 'POST', body: '{}', throwOnOkFalse: false },
+        okFalseEnv
+      );
+      assert.deepEqual(rawOkFalse, { ok: false, error: 'Port leased', code: 'LEASED' });
+
+      // Malformed JSON: throws HTTP <status> by default, returns {} on 200 with allowMalformedJson: true
+      const badJson200Env = {
+        Headers,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError('Unexpected token');
+          },
+        }),
+      };
+      await assert.rejects(
+        () => apiPostJson('/api/bad', {}, undefined, badJson200Env),
+        (err) => err.message === 'HTTP 200' && err.httpStatus === 200
+      );
+      const zwRecovered = await apiPost('/api/zw-bad', {}, { allowMalformedJson: true }, badJson200Env);
+      assert.deepEqual(zwRecovered, {});
+
+      const badJson500Env = {
+        Headers,
+        fetch: async () => ({
+          ok: false,
+          status: 502,
+          json: async () => {
+            throw new SyntaxError('Bad gateway');
+          },
+        }),
+      };
+      await assert.rejects(
+        () => apiPost('/api/zw-err', {}, { allowMalformedJson: true }, badJson500Env),
+        (err) => err.message === 'HTTP 502' && err.httpStatus === 502
+      );
+    },
+  },
+  {
+    name: 'ui/themeSync: --background hex/rgb parsing, per-document WeakMap probe reuse, and observer return',
+    fn: () => {
+      function createMockDom({ bgVar = '', probeColor = 'rgb(255, 255, 255)' } = {}) {
+        const createdProbes = [];
+        const appended = [];
+        const observerCalls = [];
+        const root = {
+          dataset: {},
+          appendChild(node) {
+            node._parent = root;
+            node.isConnected = true;
+            appended.push(node);
+            return node;
+          },
+        };
+        const doc = {
+          documentElement: root,
+          createElement(tag) {
+            const el = {
+              tagName: tag,
+              style: { cssText: '' },
+              _parent: null,
+              isConnected: false,
+              remove() {
+                this._parent = null;
+                this.isConnected = false;
+              },
+            };
+            createdProbes.push(el);
+            return el;
+          },
+        };
+        let currentBg = bgVar;
+        let currentProbeColor = probeColor;
+        class FakeMutationObserver {
+          constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+          }
+          observe(target, opts) {
+            this.observed.push({ target, opts });
+            observerCalls.push(this);
+          }
+          disconnect() {}
+          trigger() {
+            this.cb();
+          }
+        }
+        const env = {
+          document: doc,
+          MutationObserver: FakeMutationObserver,
+          getComputedStyle(target) {
+            if (target === root) {
+              return {
+                getPropertyValue(prop) {
+                  return prop === '--background' ? currentBg : '';
+                },
+              };
+            }
+            return { color: currentProbeColor };
+          },
+        };
+        return {
+          doc,
+          root,
+          env,
+          createdProbes,
+          appended,
+          observerCalls,
+          setBg(v) {
+            currentBg = v;
+          },
+          setProbeColor(c) {
+            currentProbeColor = c;
+          },
+        };
+      }
+
+      // Direct --background hex parsing avoids probe creation
+      const domDirect = createMockDom({ bgVar: '#1b1b1b' });
+      assert.equal(syncThemeScheme(domDirect.env), 'dark');
+      assert.equal(domDirect.root.dataset.theme, 'dark');
+      assert.equal(domDirect.createdProbes.length, 0);
+
+      domDirect.setBg('#fff');
+      assert.equal(syncThemeScheme(domDirect.env), 'light');
+      assert.equal(domDirect.root.dataset.theme, 'light');
+      assert.equal(domDirect.createdProbes.length, 0);
+
+      domDirect.setBg('color(srgb 0.1 0.1 0.1)');
+      assert.equal(syncThemeScheme(domDirect.env), 'dark');
+
+      // Probe fallback reuses probe per document and isolates across documents via WeakMap
+      const domA = createMockDom({ bgVar: '', probeColor: 'rgb(20, 20, 20)' });
+      const domB = createMockDom({ bgVar: '', probeColor: 'rgb(250, 250, 250)' });
+      const obsA = observeThemeScheme(domA.env);
+      assert.ok(obsA);
+      assert.equal(initThemeSync, observeThemeScheme);
+      assert.equal(domA.root.dataset.theme, 'dark');
+      assert.equal(domA.createdProbes.length, 1);
+
+      domA.setProbeColor('rgb(245, 245, 245)');
+      obsA.trigger();
+      assert.equal(domA.root.dataset.theme, 'light');
+      assert.equal(domA.createdProbes.length, 1, 'probe reused on same document');
+
+      const obsB = observeThemeScheme(domB.env);
+      assert.ok(obsB);
+      assert.equal(domB.root.dataset.theme, 'light');
+      assert.equal(domB.createdProbes.length, 1, 'separate probe created for second document');
+      assert.notEqual(domA.createdProbes[0], domB.createdProbes[0]);
+
+      // Detached probe is recreated cleanly
+      domA.createdProbes[0].remove();
+      syncThemeScheme(domA.env);
+      assert.equal(domA.createdProbes.length, 2);
+
+      // Missing MutationObserver returns null gracefully
+      assert.equal(observeThemeScheme({ document: domA.doc, getComputedStyle: domA.env.getComputedStyle }), null);
     },
   },
   {

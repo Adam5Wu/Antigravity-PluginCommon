@@ -6,14 +6,35 @@ import { getAntigravityAppDataDir } from './dataDir.mjs';
 export const ELEVATED_EXIT_CODES = Object.freeze({
   0: 'OK',
   1201: 'CANCELLED',
-  1202: 'PREFLIGHT_FAILED',
-  1203: 'INVALID_REQUEST',
+  1202: 'SESSION_NOT_INTERACTIVE',
+  1203: 'SIDECAR_UNAVAILABLE',
   1204: 'RUNNER_UNAVAILABLE',
-  1205: 'EXECUTION_FAILED',
-  1206: 'TIMEOUT',
-  1207: 'BROKER_BUSY',
-  1460: 'UAC_TIMEOUT',
+  1205: 'SHA256_MISMATCH',
+  1206: 'INVALID_ARGS',
+  1207: 'KILLED',
+  1223: 'UAC_CANCELLED',
+  1460: 'TIMEOUT_CLICK1',
 });
+
+const OUTCOME_TO_EXIT_CODE = Object.freeze({
+  CANCELLED: 1201,
+  SESSION_NOT_INTERACTIVE: 1202,
+  SIDECAR_UNAVAILABLE: 1203,
+  RUNNER_UNAVAILABLE: 1204,
+  RUNNER_INVALID: 1204,
+  RUNNER_PRECONNECT_EXIT: 1204,
+  SHA256_MISMATCH: 1205,
+  INVALID_ARGS: 1206,
+  KILLED: 1207,
+  UAC_CANCELLED: 1223,
+  DENIED_CLICK1: 1223,
+  DENIED_UAC: 1223,
+  TIMEOUT_CLICK1: 1460,
+});
+
+function mapOutcomeToExitCode(outcome) {
+  return Object.hasOwn(OUTCOME_TO_EXIT_CODE, outcome) ? OUTCOME_TO_EXIT_CODE[outcome] : 1203;
+}
 
 const PARAM_KEY_RE = /^[A-Za-z0-9]+$/;
 const ARRAY_PARAM_KEY_RE = /^-([A-Za-z0-9]+)$/;
@@ -145,11 +166,11 @@ export function createElevatedIpcClient({
     const rt = readRuntime();
     const url = `http://127.0.0.1:${rt.port}/ipc/requests`;
     const body = {
-      protocolVersion: 1,
+      protocolVersion: 2,
       ...(callerPlugin ? { callerPlugin } : {}),
       mode,
       reason,
-      script,
+      ...(mode === 'FilePath' ? {} : { script }),
       args: Array.isArray(args) ? args : [],
       workDir,
       encoding,
@@ -197,8 +218,10 @@ export function createElevatedIpcClient({
           const payloadStr = dataLines.join('\n');
           dataLines = [];
           let payload = null;
+          let parsedOk = false;
           try {
             payload = JSON.parse(payloadStr);
+            parsedOk = true;
           } catch {
             payload = { text: payloadStr };
           }
@@ -214,7 +237,19 @@ export function createElevatedIpcClient({
               if (l) stderrLines.push(l);
             }
           } else if (currentEvent === 'outcome' || (currentEvent === 'done' && !finalOutcome)) {
-            finalOutcome = payload;
+            if (parsedOk && payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+              const rawOutcome = typeof payload.outcome === 'string' ? payload.outcome.trim() : '';
+              const hasValidOutcome = rawOutcome.length > 0;
+              const hasValidExitCode = Number.isInteger(payload.exitCode);
+              const hasBadExitCode =
+                payload.exitCode !== undefined && payload.exitCode !== null && !hasValidExitCode;
+              if (!hasBadExitCode && (hasValidOutcome || hasValidExitCode)) {
+                finalOutcome = {
+                  ...payload,
+                  ...(hasValidOutcome ? { outcome: rawOutcome } : {}),
+                };
+              }
+            }
           }
         }
         currentEvent = 'message';
@@ -249,13 +284,29 @@ export function createElevatedIpcClient({
       processLine('');
     }
 
-    const exitCode = finalOutcome?.exitCode ?? 0;
-    const outcome = finalOutcome?.outcome || (exitCode === 0 ? 'COMPLETED' : 'FAILED');
+    if (finalOutcome == null) {
+      return {
+        ok: false,
+        outcome: 'SIDECAR_UNAVAILABLE',
+        exitCode: 1203,
+        message: 'IPC SSE stream ended before receiving an outcome event.',
+        stdoutLines,
+        stderrLines,
+      };
+    }
+
+    const hasIntExit = Number.isInteger(finalOutcome.exitCode);
+    const outcome = finalOutcome.outcome || (finalOutcome.exitCode === 0 ? 'COMPLETED' : 'FAILED');
+    const exitCode = hasIntExit
+      ? finalOutcome.exitCode
+      : outcome === 'COMPLETED'
+        ? 0
+        : mapOutcomeToExitCode(outcome);
     return {
       ok: outcome === 'COMPLETED' && exitCode === 0,
       outcome,
       exitCode,
-      message: finalOutcome?.message || '',
+      message: finalOutcome.message || '',
       stdoutLines,
       stderrLines,
     };

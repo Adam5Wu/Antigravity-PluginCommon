@@ -38,7 +38,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Import-Module PSScriptAnalyzer
-          $files = Get-ChildItem -Path ps, tests -Include *.ps1,*.psm1,*.psd1 -Recurse -File
+          $files = Get-ChildItem -Path ps, test, tests -Include *.ps1,*.psm1,*.psd1 -Recurse -File
           $results = @()
           foreach ($f in $files) {
             $results += Invoke-ScriptAnalyzer -Path $f.FullName -Settings lint\PSScriptAnalyzerSettings.psd1
@@ -60,7 +60,7 @@ jobs:
           npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Failed installing eslint@9" }
           $eslintBin = Join-Path $eslintDir 'node_modules\.bin\eslint.cmd'
-          & $eslintBin --config lint/eslint.config.mjs js ui test tests
+          & $eslintBin --config lint/eslint.config.mjs js lint ui test tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Ruff

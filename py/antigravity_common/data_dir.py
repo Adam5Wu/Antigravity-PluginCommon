@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 _WIN_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
@@ -21,6 +21,7 @@ def _get_env_mapping(env: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def get_antigravity_app_data_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the Antigravity application data root directory."""
     env_map = _get_env_mapping(env)
     override = (env_map.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
     if override:
@@ -74,6 +75,7 @@ def resolve_crb_data_dir(
 
 
 def is_windows_reserved_name(name: str) -> bool:
+    """Return True if the path segment stem is a Windows reserved device name."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -123,6 +125,7 @@ def validate_root_subfolder(raw: str | None) -> str:
 
 
 def sanitize_crb_user_key(username: str | None = None, user_sid: str = "") -> str:
+    """Compute the canonical per-user CRB RAMDisk scratch/temp folder key (`<user>_<rid>`)."""
     raw_user = "" if username is None else str(username).strip().lower()
     safe_user = _USER_UNSAFE_RE.sub("_", raw_user).strip("._")
     if not safe_user or all(ch == "." for ch in safe_user):
@@ -139,7 +142,9 @@ def sanitize_crb_user_key(username: str | None = None, user_sid: str = "") -> st
 def read_crb_ram_root(
     data_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    drive_root_fn: Callable[[str], str | Path] | None = None,
 ) -> Path | None:
+    """Read active CRB config.json (requiring schemaVersion == 1) and return the RAMDisk root path."""
     cfg_path = resolve_crb_data_dir(override_dir=data_dir, env=env) / "config.json"
     if not cfg_path.is_file():
         return None
@@ -149,6 +154,9 @@ def read_crb_ram_root(
         return None
 
     if not isinstance(cfg, dict):
+        return None
+    schema_ver = cfg.get("schemaVersion")
+    if type(schema_ver) is not int or schema_ver != 1:
         return None
     if cfg.get("state") != "active" or cfg.get("pendingJob") is not None:
         return None
@@ -176,7 +184,17 @@ def read_crb_ram_root(
     except ValueError:
         return None
 
-    base = Path(f"{drive_upper}:\\")
+    if drive_root_fn is not None:
+        try:
+            custom_root = drive_root_fn(drive_upper)
+        except Exception:
+            return None
+        if not custom_root:
+            return None
+        base = Path(custom_root)
+    else:
+        base = Path(f"{drive_upper}:\\")
+
     if not sub:
         return base
     return base.joinpath(*sub.split("\\"))

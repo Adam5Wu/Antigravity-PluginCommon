@@ -8,27 +8,35 @@ Antigravity-PluginCommon provides common PowerShell, Node.js, Python, and browse
 
 ## Installation and Submodule Usage
 
-Consumer repositories mount this repository at `shared` and configure recursive submodule checkouts in continuous integration. When working locally with worktrees, use the recursive submodule flags or the shared machine tooling helpers so submodules initialize and clean up automatically.
+Consumer repositories mount this repository at `shared` and configure recursive submodule checkouts in continuous integration. When working locally with worktrees, use recursive submodule flags or machine tooling helpers so submodules initialize and clean up automatically.
 
 ```powershell
 git submodule add -b dev https://github.com/Adam5Wu/Antigravity-PluginCommon.git shared
 ```
 
-Release archives built through the shared packager flatten runtime files from `shared` directly into the distributable zip, allowing standalone installation via each plugin's registration script without git installed.
+Release archives built through the shared packager (`ps/Build-PluginRelease.ps1`) stream validated runtime entries directly into the distributable zip, exclude `TODO.md` by default, and bundle core shared runtime helpers (LICENSE, SafeDelete.ps1, Mirror-PluginFiles.ps1, JavaScript modules, and UI modules) so standalone installation works without git. Optional runtime files such as `ps/TestRamScratch.ps1` and `py/*.py` are excluded unless explicitly requested with the `-SharedInclude` parameter (or `shared_include` in `plugin-release.yml`), keeping Python runtime bundling decoupled from `has_python`.
 
 ## Layout
 
 | Directory | Contents and Purpose |
 | :--- | :--- |
-| `ps/` | PowerShell 5.1 modules for reparse-safe deletion, bundle mirroring, deterministic release packaging, and test environment discovery. |
-| `js/` | Zero-dependency Node.js ESM helpers for sidecar bootstrap, data directory resolution, elevated IPC requests, and reparse-safe file deletion. |
+| `ps/` | PowerShell 5.1 modules for reparse-safe deletion (SafeDelete.ps1), bundle mirroring and atomic manifest writing (Mirror-PluginFiles.ps1), deterministic release packaging (Build-PluginRelease.ps1), and RAMDisk test scratch management (TestRamScratch.ps1). |
+| `js/` | Zero-dependency Node.js ESM helpers for sidecar SDK loading and lifecycle bootstrap (sidecarBootstrap.mjs), data directory resolution (dataDir.mjs), elevated IPC v2 requests (elevatedClient.mjs), and reparse-safe file deletion (fsSafeDelete.mjs). |
 | `py/antigravity_common/` | Standard-library Python helpers for Antigravity data directories, RAMDisk discovery, and user-key sanitization. |
-| `ui/` | Browser ES module controller (`twoClickArm.js`) for keyed two-click arming and countdown confirmation. |
-| `test/` | Shared browser UI test driver, mock sidecar loader, and deterministic test-order helpers for JS and Python. |
+| `ui/` | Browser ES modules for keyed two-click arming (twoClickArm.js), sidecar HTTP API requests (sidecarClient.js), and host theme synchronization (themeSync.js). |
+| `test/` | Shared PowerShell test runner and CLI/order/budget modules (TestRunnerCore.ps1, TestCliResolvers.ps1, TestOrder.ps1, TestPerfBudget.ps1, Invoke-RepoEncodingAndDocsCheck.ps1, Invoke-PluginLint.ps1), JS syntax checker (checkSyntax.mjs), headless browser driver, mock sidecar loader, and test-order helpers. |
 | `lint/` | Shared PSScriptAnalyzer, ESLint flat configuration, and Ruff lint settings. |
-| `.github/workflows/` | Repository self-CI (`ci.yml`) and reusable plugin CI and release workflows (`plugin-ci.yml`, `plugin-release.yml`). |
+| `.github/workflows/` | Repository CI (ci.yml), tag-triggered release publishing (release.yml), and reusable plugin workflows (plugin-ci.yml, plugin-release.yml). |
 
-Documentation and test-runner contracts are defined in [DOCS_STYLE.md](DOCS_STYLE.md) and [TESTING_STANDARDS.md](TESTING_STANDARDS.md).
+## Shared Helpers and Workflows
+
+- **UI Client and Theme Sync**: `ui/sidecarClient.js` exports apiFetch, apiJson, apiPostJson, and apiPost for sidecar HTTP calls, while `ui/themeSync.js` exports syncThemeScheme, observeThemeScheme, and initThemeSync with WeakMap-scoped per-document probes.
+- **Sidecar Bootstrap and Elevated IPC**: `js/sidecarBootstrap.mjs` provides loadSidecarSdk, constructSidecarApp, and an onServer lifecycle hook on createSidecarApp. `js/elevatedClient.mjs` emits protocolVersion 2 requests (omitting script on FilePath), aligns ELEVATED_EXIT_CODES, and fails closed with exit code 1203 on truncated SSE streams.
+- **Registration Manifests**: `ps/Mirror-PluginFiles.ps1` provides Write-RegisteredSidecarManifest for atomic UTF-8 no-BOM sidecar manifest updates.
+- **Reusable CI and Release Workflows**: `plugin-ci.yml` and `plugin-release.yml` accept `extra_forbidden_doc_tokens` for repository-specific docs hygiene rules, pass workflow inputs via step environment variables, invoke `shared/test/Invoke-PluginLint.ps1` and `shared/test/Invoke-RepoEncodingAndDocsCheck.ps1` with fallback support for older submodule pins, and upload browser failure artifacts. `plugin-release.yml` also accepts `shared_include` to forward explicit `-SharedInclude` entries to the packager.
+- **Tag-Triggered Repository Release**: `.github/workflows/release.yml` triggers on semantic version tags, verifies matching headings in `CHANGELOG.md`, runs linters and CI verification checks, and publishes the GitHub release.
+
+Documentation, testing standards, and release history are maintained in [DOCS_STYLE.md](DOCS_STYLE.md), [TESTING_STANDARDS.md](TESTING_STANDARDS.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Testing
 

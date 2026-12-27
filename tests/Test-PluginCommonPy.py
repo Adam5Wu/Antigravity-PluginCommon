@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import functools
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +30,7 @@ from antigravity_common import (  # noqa: E402
 )
 from test_order import (  # noqa: E402
     configure_unittest_order,
+    main as test_order_main,
     order_test_suite,
     resolve_test_order,
 )
@@ -149,6 +153,7 @@ class TestDataDirParity(unittest.TestCase):
             cfg_path.write_text(
                 json.dumps(
                     {
+                        "schemaVersion": 1,
                         "state": "active",
                         "pendingJob": None,
                         "volume": {"driveLetter": "r"},
@@ -162,10 +167,42 @@ class TestDataDirParity(unittest.TestCase):
                 Path("R:\\work\\ram"),
             )
 
+            # Custom drive_root_fn override
+            self.assertEqual(
+                read_crb_ram_root(
+                    env={"CACHED_RAM_BUILD_DATA_DIR": str(crb_dir)},
+                    drive_root_fn=lambda ltr: str(Path(tmp) / f"drive_{ltr}"),
+                ),
+                Path(tmp) / "drive_R" / "work" / "ram",
+            )
+            self.assertIsNone(
+                read_crb_ram_root(
+                    env={"CACHED_RAM_BUILD_DATA_DIR": str(crb_dir)},
+                    drive_root_fn=lambda _ltr: (_ for _ in ()).throw(RuntimeError("boom")),
+                )
+            )
+
+            # schemaVersion must be strictly integer 1
+            for bad_schema in (None, 0, 2, "1", True):
+                payload: dict[str, object] = {
+                    "state": "active",
+                    "pendingJob": None,
+                    "volume": {"driveLetter": "R"},
+                    "build": {"rootSubfolder": ""},
+                }
+                if bad_schema is not None:
+                    payload["schemaVersion"] = bad_schema
+                cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+                self.assertIsNone(
+                    read_crb_ram_root(env={"CACHED_RAM_BUILD_DATA_DIR": str(crb_dir)}),
+                    msg=f"Expected None for schemaVersion={bad_schema!r}",
+                )
+
             # pendingJob set -> None
             cfg_path.write_text(
                 json.dumps(
                     {
+                        "schemaVersion": 1,
                         "state": "active",
                         "pendingJob": {"action": "Rebuild"},
                         "volume": {"driveLetter": "R"},
@@ -180,6 +217,7 @@ class TestDataDirParity(unittest.TestCase):
             cfg_path.write_text(
                 json.dumps(
                     {
+                        "schemaVersion": 1,
                         "state": "active",
                         "pendingJob": None,
                         "volume": {"driveLetter": "C"},
@@ -195,6 +233,7 @@ class TestDataDirParity(unittest.TestCase):
                 cfg_path.write_text(
                     json.dumps(
                         {
+                            "schemaVersion": 1,
                             "state": "active",
                             "pendingJob": None,
                             "volume": {"driveLetter": "R"},
@@ -355,6 +394,70 @@ class TestOrderHelpers(unittest.TestCase):
             classes_in_order = tuple(dict.fromkeys(item.split(".", 1)[0] for item in ids))
             class_sequences.add(classes_in_order)
         self.assertGreater(len(class_sequences), 1)
+
+    def test_file_path_vs_dotted_module_and_multi_target_ordering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mod_a = tmp_path / "mod_alpha_probe.py"
+            mod_b = tmp_path / "mod_beta_probe.py"
+            mod_a.write_text(
+                "import unittest\n"
+                "LOG = []\n"
+                "class AlphaProbe(unittest.TestCase):\n"
+                "    def test_one(self):\n"
+                "        print('RAN:AlphaProbe.test_one')\n"
+                "    def test_two(self):\n"
+                "        print('RAN:AlphaProbe.test_two')\n"
+                "    def test_three(self):\n"
+                "        print('RAN:AlphaProbe.test_three')\n",
+                encoding="utf-8",
+            )
+            mod_b.write_text(
+                "import unittest\n"
+                "class BetaProbe(unittest.TestCase):\n"
+                "    def test_x(self):\n"
+                "        print('RAN:BetaProbe.test_x')\n"
+                "    def test_y(self):\n"
+                "        print('RAN:BetaProbe.test_y')\n",
+                encoding="utf-8",
+            )
+
+            saved_order = os.environ.get("AGY_TEST_ORDER")
+            saved_seed = os.environ.get("AGY_TEST_SEED")
+            sys.path.insert(0, str(tmp_path))
+            try:
+                os.environ["AGY_TEST_ORDER"] = "shuffle"
+                os.environ["AGY_TEST_SEED"] = "424242"
+
+                def _run_capture(argv: list[str]) -> list[str]:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = test_order_main(argv)
+                    self.assertEqual(rc, 0)
+                    return [ln for ln in buf.getvalue().splitlines() if ln.startswith("RAN:")]
+
+                by_path = _run_capture(["-q", str(mod_a)])
+                by_mod = _run_capture(["-q", "mod_alpha_probe"])
+                self.assertEqual(by_path, by_mod)
+
+                os.environ["AGY_TEST_ORDER"] = "reverse"
+                os.environ["AGY_TEST_SEED"] = "1"
+                multi_rev = _run_capture(["-q", str(mod_a), str(mod_b)])
+                self.assertTrue(multi_rev[0].startswith("RAN:BetaProbe."))
+                self.assertTrue(multi_rev[-1].startswith("RAN:AlphaProbe."))
+            finally:
+                if str(tmp_path) in sys.path:
+                    sys.path.remove(str(tmp_path))
+                for mname in ("mod_alpha_probe", "mod_beta_probe", "_agy_ordered_mod_alpha_probe", "_agy_ordered_mod_beta_probe"):
+                    sys.modules.pop(mname, None)
+                if saved_order is None:
+                    os.environ.pop("AGY_TEST_ORDER", None)
+                else:
+                    os.environ["AGY_TEST_ORDER"] = saved_order
+                if saved_seed is None:
+                    os.environ.pop("AGY_TEST_SEED", None)
+                else:
+                    os.environ["AGY_TEST_SEED"] = saved_seed
 
 
 if __name__ == "__main__":
