@@ -212,7 +212,9 @@ if ($HasPython) {
 
     if (-not [string]::IsNullOrWhiteSpace($ruffExe)) {
         Push-Location -LiteralPath $resolvedRoot
+        $prevEap = $ErrorActionPreference
         try {
+            $ErrorActionPreference = 'Continue'
             $global:LASTEXITCODE = 0
             if ($ruffExe -eq 'python') {
                 $pyExe = Resolve-PythonToolCommand
@@ -221,11 +223,13 @@ if ($HasPython) {
             else {
                 & $ruffExe check --config $effRuffConfig @effPyTargets
             }
-            if ($LASTEXITCODE -ne 0) {
-                throw "ruff exited with code $LASTEXITCODE"
+            $ruffEc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+            if ($ruffEc -ne 0) {
+                throw "ruff exited with code $ruffEc"
             }
         }
         finally {
+            $ErrorActionPreference = $prevEap
             Pop-Location
         }
         $ran.Add('ruff')

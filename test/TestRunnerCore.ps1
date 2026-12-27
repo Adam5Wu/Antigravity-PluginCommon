@@ -660,7 +660,8 @@ function Invoke-AgyTestSuiteMatrix {
             }
         }
 
-        $effMaxWorkers = if ($MaxWorkers -gt 0) { $MaxWorkers } else { [Math]::Min([Math]::Max(1, [Environment]::ProcessorCount), 4) }
+        $defaultMaxWorkers = if ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') { 2 } else { 4 }
+        $effMaxWorkers = if ($MaxWorkers -gt 0) { $MaxWorkers } else { [Math]::Min([Math]::Max(1, [Environment]::ProcessorCount), $defaultMaxWorkers) }
         if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
         if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
             $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))

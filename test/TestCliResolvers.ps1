@@ -314,10 +314,17 @@ function Invoke-NodeEslint {
         $pushed = $true
     }
     try {
-        $global:LASTEXITCODE = 0
-        $argsList = @('--config', $ConfigPath) + $Targets
-        & $eslintCmd @argsList
-        $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $global:LASTEXITCODE = 0
+            $argsList = @('--config', $ConfigPath, '--no-error-on-unmatched-pattern') + $Targets
+            & $eslintCmd @argsList
+            $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
         return $ec
     }
     finally {
