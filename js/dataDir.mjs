@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const RESERVED_WIN_NAMES_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
-const RESERVED_RAMROOT_DIRS_RE = /^(builds|cache|temp|plugins)$/i;
+const RESERVED_RAMROOT_DIRS_RE = /^(builds|cache|temp|plugins|tests)$/i;
 
 export function getAntigravityAppDataDir({ env = process.env, homeDir = os.homedir() } = {}) {
   const override = typeof env?.ANTIGRAVITY_APP_DATA_DIR === 'string' ? env.ANTIGRAVITY_APP_DATA_DIR.trim() : '';

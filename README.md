@@ -24,6 +24,7 @@ Release archives built through the shared packager flatten runtime files from `s
 | `js/` | Zero-dependency Node.js ESM helpers for sidecar bootstrap, data directory resolution, elevated IPC requests, and reparse-safe file deletion. |
 | `py/antigravity_common/` | Standard-library Python helpers for Antigravity data directories, RAMDisk discovery, and user-key sanitization. |
 | `ui/` | Browser ES module controller (`twoClickArm.js`) for keyed two-click arming and countdown confirmation. |
+| `test/` | Shared browser UI test driver, mock sidecar loader, and deterministic test-order helpers for JS and Python. |
 | `lint/` | Shared PSScriptAnalyzer, ESLint flat configuration, and Ruff lint settings. |
 | `.github/workflows/` | Repository self-CI (`ci.yml`) and reusable plugin CI and release workflows (`plugin-ci.yml`, `plugin-release.yml`). |
 
@@ -37,7 +38,7 @@ Run the local verification suite from Windows PowerShell 5.1 to validate encodin
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1
 ```
 
-Pass `-CiOnly` for host-independent checks, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
+Pass `-CiOnly` for host-independent checks, `-Order` and `-OrderSeed` for deterministic test ordering or replay, `-NoRamTemp` to skip RAMDisk scratch redirection, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
 
 ## License
 

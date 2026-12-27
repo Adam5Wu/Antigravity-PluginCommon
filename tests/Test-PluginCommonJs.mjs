@@ -28,13 +28,22 @@ import {
   deleteDirectorySafeSync,
   emptyDirectoryReparseSafeSync,
 } from '../js/fsSafeDelete.mjs';
+import {
+  orderItems,
+  registerOrderedTests,
+  resolveTestOrder,
+  runOrderedSubtests,
+} from '../test/orderGuard.mjs';
 import { TwoClickArmController } from '../ui/twoClickArm.js';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('sidecarBootstrap: isEntrypoint handles query/hash and platform case rules', () => {
+const jsUnitCases = [
+  {
+    name: 'sidecarBootstrap: isEntrypoint handles query/hash and platform case rules',
+    fn: () => {
   const tmpDir = makeTempDir('pc_entry_');
   try {
     const scriptPath = path.join(tmpDir, 'MyEntry.mjs');
@@ -54,9 +63,11 @@ test('sidecarBootstrap: isEntrypoint handles query/hash and platform case rules'
   } finally {
     deleteDirectorySafeSync(tmpDir);
   }
-});
-
-test('sidecarBootstrap: jsonError and createSidecarApp lifecycle', async () => {
+    },
+  },
+  {
+    name: 'sidecarBootstrap: jsonError and createSidecarApp lifecycle',
+    fn: async () => {
   class MockResponse {
     constructor(body, init) {
       this.body = body;
@@ -101,9 +112,11 @@ test('sidecarBootstrap: jsonError and createSidecarApp lifecycle', async () => {
   const detach = registerShutdownHandlers(() => {});
   assert.equal(typeof detach, 'function');
   detach();
-});
-
-test('dataDir: resolves app data, own sidecar, and CRB dir without env leakage', () => {
+    },
+  },
+  {
+    name: 'dataDir: resolves app data, own sidecar, and CRB dir without env leakage',
+    fn: () => {
   const homeDir = path.join('C:', 'Users', 'tester');
   assert.equal(
     getAntigravityAppDataDir({ env: {}, homeDir }),
@@ -144,9 +157,11 @@ test('dataDir: resolves app data, own sidecar, and CRB dir without env leakage',
     }),
     path.resolve(crbOverride)
   );
-});
-
-test('dataDir: isWindowsReservedName, validateRootSubfolder, and sanitizeCrbUserKey', () => {
+    },
+  },
+  {
+    name: 'dataDir: isWindowsReservedName, validateRootSubfolder, and sanitizeCrbUserKey',
+    fn: () => {
   assert.equal(isWindowsReservedName('CON'), true);
   assert.equal(isWindowsReservedName('con.txt'), true);
   assert.equal(isWindowsReservedName('NUL'), true);
@@ -165,6 +180,9 @@ test('dataDir: isWindowsReservedName, validateRootSubfolder, and sanitizeCrbUser
     'Cache',
     'temp/sub',
     'plugins',
+    'tests',
+    'Tests',
+    'tests/sub',
     '.',
     '..',
     '...',
@@ -189,9 +207,11 @@ test('dataDir: isWindowsReservedName, validateRootSubfolder, and sanitizeCrbUser
   assert.equal(sanitizeCrbUserKey('CON', 'S-1-5-21-1-1002'), 'u_con_1002');
   assert.equal(sanitizeCrbUserKey('', ''), 'user_0');
   assert.equal(sanitizeCrbUserKey('...', 'invalid'), 'user_0');
-});
-
-test('elevatedClient: exit codes, encodeProvisionerWireArgs, and SSE IPC request', async () => {
+    },
+  },
+  {
+    name: 'elevatedClient: exit codes, encodeProvisionerWireArgs, and SSE IPC request',
+    fn: async () => {
   assert.equal(ELEVATED_EXIT_CODES[0], 'OK');
   assert.equal(ELEVATED_EXIT_CODES[1201], 'CANCELLED');
   assert.equal(ELEVATED_EXIT_CODES[1202], 'PREFLIGHT_FAILED');
@@ -284,9 +304,11 @@ test('elevatedClient: exit codes, encodeProvisionerWireArgs, and SSE IPC request
   } finally {
     deleteDirectorySafeSync(tmpBrokerDir);
   }
-});
-
-test('fsSafeDelete: unlinks NTFS junctions without traversing target', () => {
+    },
+  },
+  {
+    name: 'fsSafeDelete: unlinks NTFS junctions without traversing target',
+    fn: () => {
   const tmpRoot = makeTempDir('pc_fs_');
   try {
     const targetDir = path.join(tmpRoot, 'target');
@@ -315,9 +337,11 @@ test('fsSafeDelete: unlinks NTFS junctions without traversing target', () => {
   } finally {
     deleteDirectorySafeSync(tmpRoot);
   }
-});
-
-test('ui/twoClickArm: keyed guard, confirm, onExpire, cancel, and destroy', async () => {
+    },
+  },
+  {
+    name: 'ui/twoClickArm: keyed guard, confirm, onExpire, cancel, and destroy',
+    fn: async () => {
   const log = [];
   const ctl = new TwoClickArmController({
     ttlMs: 120,
@@ -362,4 +386,119 @@ test('ui/twoClickArm: keyed guard, confirm, onExpire, cancel, and destroy', asyn
     ['arm', 'd1', null],
     ['cancel', 'd1', 'destroy'],
   ]);
-});
+    },
+  },
+  {
+    name: 'orderGuard: resolveTestOrder validates modes, seeds, and standalone env fallback',
+    fn: () => {
+      const def = resolveTestOrder({});
+      assert.equal(def.mode, 'shuffle');
+      assert.ok(Number.isSafeInteger(def.seed) && def.seed >= 1 && def.seed <= 2147483647);
+
+      assert.deepEqual(
+        resolveTestOrder({ AGY_TEST_ORDER: 'REVERSE', AGY_TEST_SEED: '4242' }),
+        { mode: 'reverse', seed: 4242 }
+      );
+      assert.deepEqual(
+        resolveTestOrder({ AGY_TEST_ORDER: 'canonical', AGY_TEST_SEED: '2147483647' }),
+        { mode: 'canonical', seed: 2147483647 }
+      );
+
+      for (const badEnv of [
+        { AGY_TEST_ORDER: 'bogus', AGY_TEST_SEED: '1' },
+        { AGY_TEST_ORDER: 'shuffle', AGY_TEST_SEED: '0' },
+        { AGY_TEST_ORDER: 'shuffle', AGY_TEST_SEED: '-7' },
+        { AGY_TEST_ORDER: 'shuffle', AGY_TEST_SEED: '2147483648' },
+        { AGY_TEST_ORDER: 'shuffle', AGY_TEST_SEED: 'abc' },
+      ]) {
+        assert.throws(() => resolveTestOrder(badEnv));
+      }
+
+      const savedOrder = process.env.AGY_TEST_ORDER;
+      const savedSeed = process.env.AGY_TEST_SEED;
+      try {
+        delete process.env.AGY_TEST_ORDER;
+        delete process.env.AGY_TEST_SEED;
+        const standalone = resolveTestOrder();
+        assert.equal(process.env.AGY_TEST_ORDER, standalone.mode);
+        assert.equal(process.env.AGY_TEST_SEED, String(standalone.seed));
+      } finally {
+        if (savedOrder === undefined) delete process.env.AGY_TEST_ORDER;
+        else process.env.AGY_TEST_ORDER = savedOrder;
+        if (savedSeed === undefined) delete process.env.AGY_TEST_SEED;
+        else process.env.AGY_TEST_SEED = savedSeed;
+      }
+    },
+  },
+  {
+    name: 'orderGuard: orderItems deterministic shuffle, reverse, canonical, and salt separation',
+    fn: () => {
+      const items = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l'];
+      const canon = orderItems(items, { mode: 'canonical', seed: 99, salt: 's1' });
+      assert.deepEqual(canon, items);
+      assert.notEqual(canon, items);
+
+      const rev = orderItems(items, { mode: 'reverse', seed: 99, salt: 's1' });
+      assert.deepEqual(rev, [...items].reverse());
+      assert.deepEqual(items, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l']);
+
+      const s1a = orderItems(items, { mode: 'shuffle', seed: 123456, salt: 'alpha' });
+      const s1b = orderItems(items, { mode: 'shuffle', seed: 123456, salt: 'alpha' });
+      const s2 = orderItems(items, { mode: 'shuffle', seed: 654321, salt: 'alpha' });
+      const sDiffSalt = orderItems(items, { mode: 'shuffle', seed: 123456, salt: 'beta' });
+
+      assert.deepEqual(s1a, s1b);
+      assert.deepEqual([...s1a].sort(), [...items].sort());
+      assert.notDeepEqual(s1a, s2);
+      assert.notDeepEqual(s1a, sDiffSalt);
+    },
+  },
+  {
+    name: 'orderGuard: registerOrderedTests and runOrderedSubtests forward options cleanly',
+    fn: async (t) => {
+      const recorded = [];
+      const mockTestFn = (name, optsOrFn, maybeFn) => {
+        if (typeof optsOrFn === 'function') {
+          recorded.push({ name, opts: null, fn: optsOrFn });
+        } else {
+          recorded.push({ name, opts: optsOrFn, fn: maybeFn });
+        }
+      };
+      const fnA = () => 'a';
+      const fnB = () => 'b';
+      const fnC = () => 'c';
+      registerOrderedTests(
+        mockTestFn,
+        [
+          { name: 'case-a', skip: true, fn: fnA },
+          { name: 'case-b', options: { timeout: 2500 }, fn: fnB },
+          { name: 'case-c', fn: fnC },
+        ],
+        { mode: 'reverse', seed: 77, salt: 'reg' }
+      );
+      assert.deepEqual(
+        recorded.map((r) => [r.name, r.opts]),
+        [
+          ['case-c', null],
+          ['case-b', { timeout: 2500 }],
+          ['case-a', { skip: true }],
+        ]
+      );
+      assert.equal(recorded[0].fn(), 'c');
+
+      const seenSubtests = [];
+      await runOrderedSubtests(
+        t,
+        [
+          { name: 'sub-1', fn: () => seenSubtests.push('sub-1') },
+          { name: 'sub-2', skip: 'intentional skip check', fn: () => seenSubtests.push('sub-2') },
+          { name: 'sub-3', fn: () => seenSubtests.push('sub-3') },
+        ],
+        { mode: 'reverse', seed: 77, salt: 'sub' }
+      );
+      assert.deepEqual(seenSubtests, ['sub-3', 'sub-1']);
+    },
+  },
+];
+
+registerOrderedTests(test, jsUnitCases, { salt: 'Test-PluginCommonJs' });

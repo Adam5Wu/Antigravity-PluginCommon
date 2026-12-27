@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 _WIN_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
-_RESERVED_RAMROOT_DIRS_RE = re.compile(r"^(builds|cache|temp|plugins)$", re.IGNORECASE)
+_RESERVED_RAMROOT_DIRS_RE = re.compile(r"^(builds|cache|temp|plugins|tests)$", re.IGNORECASE)
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]$")
 _USER_UNSAFE_RE = re.compile(r"[^a-z0-9._-]+")
 _SID_RID_RE = re.compile(r"-(\d+)$")

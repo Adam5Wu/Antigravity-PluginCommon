@@ -14,6 +14,7 @@ import {
   waitUntil,
 } from '../test/headlessBrowser.mjs';
 import { Response as MockResponse, SidecarApp as MockSidecarApp } from '../test/mockSidecarSdk.mjs';
+import { registerOrderedTests, runOrderedSubtests } from '../test/orderGuard.mjs';
 
 async function runSidecarParityCheck(label, SidecarAppCtor, ResponseCtor) {
   const saved = {
@@ -79,20 +80,25 @@ async function runSidecarParityCheck(label, SidecarAppCtor, ResponseCtor) {
   }
 }
 
-test('mockSidecarSdk matches host sidecar_sdk HTTP and token contract', async () => {
-  await runSidecarParityCheck('mock', MockSidecarApp, MockResponse);
+const browserCases = [
+  {
+    name: 'mockSidecarSdk matches host sidecar_sdk HTTP and token contract',
+    fn: async () => {
+      await runSidecarParityCheck('mock', MockSidecarApp, MockResponse);
 
-  const hostLoader = process.env.AGY_HOST_SIDECAR_SDK_LOADER;
-  if (hostLoader) {
-    const hostIndexPath = path.join(path.dirname(new URL(hostLoader).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'index.mjs');
-    if (fs.existsSync(hostIndexPath)) {
-      const hostSdk = await import(pathToFileURL(hostIndexPath).href);
-      await runSidecarParityCheck('host', hostSdk.SidecarApp, hostSdk.Response);
-    }
-  }
-});
-
-test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics, and artifacts', async (t) => {
+      const hostLoader = process.env.AGY_HOST_SIDECAR_SDK_LOADER;
+      if (hostLoader) {
+        const hostIndexPath = path.join(path.dirname(new URL(hostLoader).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'index.mjs');
+        if (fs.existsSync(hostIndexPath)) {
+          const hostSdk = await import(pathToFileURL(hostIndexPath).href);
+          await runSidecarParityCheck('host', hostSdk.SidecarApp, hostSdk.Response);
+        }
+      }
+    },
+  },
+  {
+    name: 'headlessBrowser drives real Chromium interactions, hit-tests, diagnostics, and artifacts',
+    fn: async (t) => {
   const exe = resolveChromiumExecutable();
   if (!exe) {
     if (shouldFailOnMissingBrowser()) {
@@ -201,98 +207,141 @@ render();
 
   const server = await app.run();
   const port = server.address().port;
-  const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-art-'));
+  const baseUrl = `http://127.0.0.1:${port}/?token=browser-tok`;
   let browser;
-  let page;
+
+  const withFreshPage = async (fn) => {
+    const page = await browser.newPage();
+    try {
+      await page.goto(baseUrl);
+      await fn(page);
+    } finally {
+      await page.close();
+    }
+  };
 
   try {
     browser = await launchBrowser({ executablePath: exe, viewport: { width: 420, height: 800 } });
-    page = await browser.newPage();
-    await page.goto(`http://127.0.0.1:${port}/?token=browser-tok`);
-    await page.assertNoHorizontalOverflow();
 
-    // Shift+Click hits real button and authenticates POST with X-Sidecar-Token
-    await page.click('#btn-ok', { shift: true });
-    await page.waitFor(() => {
-      const txt = document.getElementById('out')?.textContent || '';
-      return txt.includes('"server":1');
-    }, { message: 'server ping response rendered' });
-    const afterClick = JSON.parse(await page.getText('#out'));
-    assert.equal(afterClick.clicks, 1);
-    assert.equal(afterClick.shift, true);
-    assert.equal(afterClick.server, 1);
+    await runOrderedSubtests(
+      t,
+      [
+        {
+          name: 'interactions, hit-tests, inputs, theme, and two-click arm',
+          fn: async () => {
+            await withFreshPage(async (page) => {
+              await page.assertNoHorizontalOverflow();
 
-    // Hit-test rejects occluded button click
-    await assert.rejects(() => page.click('#btn-occluded'), /occluded/i);
+              // Shift+Click hits real button and authenticates POST with X-Sidecar-Token
+              await page.click('#btn-ok', { shift: true });
+              await page.waitFor(() => {
+                const txt = document.getElementById('out')?.textContent || '';
+                return txt.includes('"server":1');
+              }, { message: 'server ping response rendered' });
+              const afterClick = JSON.parse(await page.getText('#out'));
+              assert.equal(afterClick.clicks, 1);
+              assert.equal(afterClick.shift, true);
+              assert.equal(afterClick.server, 1);
 
-    // Fill, wheel, paste, selectOption, checkbox, and theme-change host message
-    await page.fill('#inp', 'hello');
-    assert.equal(await page.getValue('#inp'), 'hello');
-    await page.wheel('#inp', -120, { shift: true });
-    await page.paste('#inp', '192.168.1.5-20');
-    await page.selectOption('#sel', 'b');
-    assert.equal(await page.getValue('#sel'), 'b');
-    await page.setChecked('#chk', true);
-    assert.equal(await page.evaluate(() => document.getElementById('chk').checked), true);
-    await page.assertThemeAndApiContract({ token: 'browser-tok' });
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#fafafa');
+              // Hit-test rejects occluded button click
+              await assert.rejects(() => page.click('#btn-occluded'), /occluded/i);
 
-    // New shared BrowserPage ergonomics: isDisabled, setSelectValue (opacity:0), clickTwoClickArm, waitForHidden, waitForText, waitUntil
-    assert.equal(await page.isDisabled('#btn-dis'), true);
-    assert.equal(await page.isDisabled('#btn-ok'), false);
-    assert.equal(await page.isDisabled('#nonexistent'), null);
-    await page.setSelectValue('#sel-overlay', 'y');
-    await page.clickTwoClickArm('#btn-arm');
-    await page.waitForHidden('#toggle-box');
-    await page.waitForText('#out', /"armedConfirmed":true/);
-    let pollHits = 0;
-    await waitUntil(() => {
-      pollHits += 1;
-      return pollHits >= 2;
-    }, { pollMs: 10, message: 'waitUntil polls Node condition' });
+              // Fill, wheel, paste, selectOption, checkbox, and theme-change host message
+              await page.fill('#inp', 'hello');
+              assert.equal(await page.getValue('#inp'), 'hello');
+              await page.wheel('#inp', -120, { shift: true });
+              await page.paste('#inp', '192.168.1.5-20');
+              await page.selectOption('#sel', 'b');
+              assert.equal(await page.getValue('#sel'), 'b');
+              await page.setChecked('#chk', true);
+              assert.equal(await page.evaluate(() => document.getElementById('chk').checked), true);
+              await page.assertThemeAndApiContract({ token: 'browser-tok' });
+              assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#fafafa');
 
-    const finalState = JSON.parse(await page.getText('#out'));
-    assert.equal(finalState.wheel, 1);
-    assert.equal(finalState.wheelShift, true);
-    assert.equal(finalState.pasted, '192.168.1.5-20');
-    assert.equal(finalState.overlayVal, 'y');
-    assert.equal(finalState.armedConfirmed, true);
+              // New shared BrowserPage ergonomics: isDisabled, setSelectValue (opacity:0), clickTwoClickArm, waitForHidden, waitForText, waitUntil
+              assert.equal(await page.isDisabled('#btn-dis'), true);
+              assert.equal(await page.isDisabled('#btn-ok'), false);
+              assert.equal(await page.isDisabled('#nonexistent'), null);
+              await page.setSelectValue('#sel-overlay', 'y');
+              await page.clickTwoClickArm('#btn-arm');
+              await page.waitForHidden('#toggle-box');
+              await page.waitForText('#out', /"armedConfirmed":true/);
+              let pollHits = 0;
+              await waitUntil(() => {
+                pollHits += 1;
+                return pollHits >= 2;
+              }, { pollMs: 10, message: 'waitUntil polls Node condition' });
 
-    await page.assertClean();
+              const finalState = JSON.parse(await page.getText('#out'));
+              assert.equal(finalState.wheel, 1);
+              assert.equal(finalState.wheelShift, true);
+              assert.equal(finalState.pasted, '192.168.1.5-20');
+              assert.equal(finalState.overlayVal, 'y');
+              assert.equal(finalState.armedConfirmed, true);
 
-    // allowHttpStatus: unallowed 409 fails assertClean(), allowed 409 passes assertClean()
-    await page.click('#btn-409');
-    await page.waitForText('#out', /"status409":409/);
-    await assert.rejects(() => page.assertClean(), /409/);
-    page.allowHttpStatus('/api/conflict', 409);
-    await page.assertClean();
-    page.clearAllowedHttpStatuses();
-    await assert.rejects(() => page.assertClean(), /409/);
-
-    // Verify failure artifact capture writes PNG, HTML, and diag JSON
-    await assert.rejects(
-      () => runWithFailureArtifacts(page, 'sample-failure', async () => {
-        throw new Error('intentional-test-boom');
-      }, { outDir: artifactDir }),
-      /intentional-test-boom/,
+              await page.assertClean();
+            });
+          },
+        },
+        {
+          name: 'allowHttpStatus gates 409 assertion cleanly',
+          fn: async () => {
+            await withFreshPage(async (page) => {
+              await page.click('#btn-409');
+              await page.waitForText('#out', /"status409":409/);
+              await assert.rejects(() => page.assertClean(), /409/);
+              page.allowHttpStatus('/api/conflict', 409);
+              await page.assertClean();
+              page.clearAllowedHttpStatuses();
+              await assert.rejects(() => page.assertClean(), /409/);
+            });
+          },
+        },
+        {
+          name: 'runWithFailureArtifacts writes png, html, and diag json',
+          fn: async () => {
+            const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-art-'));
+            try {
+              await withFreshPage(async (page) => {
+                await assert.rejects(
+                  () => runWithFailureArtifacts(page, 'sample-failure', async () => {
+                    throw new Error('intentional-test-boom');
+                  }, { outDir: artifactDir }),
+                  /intentional-test-boom/,
+                );
+                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.png')), true);
+                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.html')), true);
+                assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.diag.json')), true);
+              });
+            } finally {
+              fs.rmSync(artifactDir, { recursive: true, force: true });
+            }
+          },
+        },
+        {
+          name: 'getCspViolations captures inline script CSP violation',
+          fn: async () => {
+            await withFreshPage(async (page) => {
+              await page.evaluate(() => {
+                const s = document.createElement('script');
+                s.textContent = 'window.__badInline = 1;';
+                document.head.appendChild(s);
+              });
+              const csp = await page.getCspViolations();
+              assert.ok(csp.length >= 1, 'Expected CSP violation for inline script');
+            });
+          },
+        },
+      ],
+      { salt: 'pc-browser-subtests' }
     );
-    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.png')), true);
-    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.html')), true);
-    assert.equal(fs.existsSync(path.join(artifactDir, 'sample-failure.diag.json')), true);
-
-    // Verify CSP violation capture works
-    await page.evaluate(() => {
-      const s = document.createElement('script');
-      s.textContent = 'window.__badInline = 1;';
-      document.head.appendChild(s);
-    });
-    const csp = await page.getCspViolations();
-    assert.ok(csp.length >= 1, 'Expected CSP violation for inline script');
   } finally {
-    if (page) await page.close();
     if (browser) await browser.close();
     await app.close();
-    fs.rmSync(artifactDir, { recursive: true, force: true });
     envGuard.restore();
   }
-});
+    },
+  },
+];
+
+registerOrderedTests(test, browserCases, { salt: 'Test-PluginCommonBrowser' });

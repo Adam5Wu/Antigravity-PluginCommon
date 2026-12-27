@@ -69,7 +69,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -m pip install --quiet ruff
           if ($LASTEXITCODE -ne 0) { throw "Failed installing ruff" }
-          ruff check --config lint/ruff.toml py tests
+          ruff check --config lint/ruff.toml py test tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run PluginCommon checks (WinPS 5.1)
@@ -78,8 +78,32 @@ jobs:
           AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
         run: |
           $ErrorActionPreference = 'Stop'
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -CiOnly
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $reportPath = Join-Path $env:RUNNER_TEMP 'ci-report.json'
+          $global:LASTEXITCODE = 0
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -CiOnly -JsonReport $reportPath
+          $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY) -and [System.IO.File]::Exists($reportPath)) {
+            try {
+              $rep = ([System.IO.File]::ReadAllText($reportPath)) | ConvertFrom-Json
+              $modeProp = $rep.PSObject.Properties['orderMode']
+              $seedProp = $rep.PSObject.Properties['orderSeed']
+              $modeVal = if ($null -ne $modeProp) { [string]$modeProp.Value } else { '' }
+              $seedVal = if ($null -ne $seedProp -and $null -ne $seedProp.Value) { [string]$seedProp.Value } else { '' }
+              if (-not [string]::IsNullOrWhiteSpace($modeVal) -and -not [string]::IsNullOrWhiteSpace($seedVal)) {
+                $summaryLines = @(
+                  "### Test Order Replay (plugin-common)",
+                  "- Mode: ``$modeVal`` | Seed: ``$seedVal``",
+                  "- Replay: ``powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -Order $modeVal -OrderSeed $seedVal``",
+                  ""
+                )
+                [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summaryLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+              }
+            }
+            catch {
+              Write-Host "Notice: unable to parse CI report '$reportPath' for step summary: $($_.Exception.Message)"
+            }
+          }
+          if ($exitCode -ne 0) { exit $exitCode }
 
       - name: Upload browser UI failure artifacts
         if: failure()

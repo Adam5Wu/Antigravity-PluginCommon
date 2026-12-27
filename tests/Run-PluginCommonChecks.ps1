@@ -19,7 +19,17 @@ param(
     [switch]$QuietPass,
 
     [Parameter(Mandatory = $false)]
-    [switch]$CiOnly
+    [switch]$CiOnly,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('shuffle', 'reverse', 'canonical')]
+    [string]$Order = 'shuffle',
+
+    [Parameter(Mandatory = $false)]
+    [Nullable[int]]$OrderSeed = $null,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoRamTemp
 )
 
 Set-StrictMode -Version Latest
@@ -149,8 +159,9 @@ function Invoke-JsUnitSuite {
 
 function Invoke-PyUnitSuite {
     $pyExe = Resolve-PythonToolCommand
+    $orderRunner = Join-Path $repoRoot 'test\test_order.py'
     $pyTest = Join-Path $PSScriptRoot 'Test-PluginCommonPy.py'
-    $ec = Invoke-NativeToolCaptured -FilePath $pyExe -Arguments @('-B', $pyTest, '-v')
+    $ec = Invoke-NativeToolCaptured -FilePath $pyExe -Arguments @('-B', $orderRunner, '-v', $pyTest)
     if ($ec -ne 0) {
         throw "Test-PluginCommonPy.py exited with code $ec"
     }
@@ -231,7 +242,7 @@ function Invoke-LintSuite {
     $ruffCmd = Resolve-RuffCommand -Optional
     if ($null -ne $ruffCmd) {
         $global:LASTEXITCODE = 0
-        & $ruffCmd check --config (Join-Path $repoRoot 'lint\ruff.toml') (Join-Path $repoRoot 'py') (Join-Path $repoRoot 'tests')
+        & $ruffCmd check --config (Join-Path $repoRoot 'lint\ruff.toml') (Join-Path $repoRoot 'py') (Join-Path $repoRoot 'test') (Join-Path $repoRoot 'tests')
         if ($LASTEXITCODE -ne 0) {
             throw "ruff exited with code $LASTEXITCODE"
         }
@@ -251,41 +262,61 @@ function Invoke-LintSuite {
     return "Ran: $($ran -join ', ')$skipNote"
 }
 
+$savedOrderEnv = [System.Environment]::GetEnvironmentVariable('AGY_TEST_ORDER', 'Process')
+$savedSeedEnv = [System.Environment]::GetEnvironmentVariable('AGY_TEST_SEED', 'Process')
+$orderCfg = Resolve-TestOrderConfig `
+    -Order $Order `
+    -OrderExplicit:($PSBoundParameters.ContainsKey('Order')) `
+    -OrderSeed $OrderSeed `
+    -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
+    -Quiet:$QuietPass
+
+$orderedSuites = Get-OrderedTestItems -Items $selectedSuites -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt 'Run-PluginCommonChecks'
+$ramScratch = $null
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $results = New-Object System.Collections.Generic.List[object]
 
-foreach ($suite in $selectedSuites) {
-    if (-not $QuietPass) {
-        Write-Host ("==> Running {0}..." -f $suite) -ForegroundColor Cyan
-    }
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $status = 'PASS'
-    $details = ''
-    try {
-        $details = switch ($suite) {
-            'EncodingAndSyntax' { Invoke-EncodingAndSyntaxCheck }
-            'PsUnit'            { Invoke-PsUnitSuite }
-            'JsUnit'            { Invoke-JsUnitSuite }
-            'PyUnit'            { Invoke-PyUnitSuite }
-            'BrowserHarness'    { Invoke-BrowserHarnessSuite }
-            'Lint'              { Invoke-LintSuite }
+try {
+    $ramScratch = Enter-TestRamScratch -ProjectName 'Antigravity-PluginCommon' -NoRamTemp:($NoRamTemp -or $CiOnly) -Quiet:$QuietPass
+
+    foreach ($suite in $orderedSuites) {
+        if (-not $QuietPass) {
+            Write-Host ("==> Running {0}..." -f $suite) -ForegroundColor Cyan
         }
-        if ($details -like 'SKIP:*') {
-            $status = 'SKIP'
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $status = 'PASS'
+        $details = ''
+        try {
+            $details = switch ($suite) {
+                'EncodingAndSyntax' { Invoke-EncodingAndSyntaxCheck }
+                'PsUnit'            { Invoke-PsUnitSuite }
+                'JsUnit'            { Invoke-JsUnitSuite }
+                'PyUnit'            { Invoke-PyUnitSuite }
+                'BrowserHarness'    { Invoke-BrowserHarnessSuite }
+                'Lint'              { Invoke-LintSuite }
+            }
+            if ($details -like 'SKIP:*') {
+                $status = 'SKIP'
+            }
         }
+        catch {
+            $status = 'FAIL'
+            $details = $_.Exception.Message
+            Write-Host ("  [FAIL] {0}: {1}" -f $suite, $details) -ForegroundColor Red
+        }
+        $sw.Stop()
+        $results.Add([pscustomobject]@{
+            Name           = $suite
+            Status         = $status
+            ElapsedSeconds = $sw.Elapsed.TotalSeconds
+            Details        = $details
+        })
     }
-    catch {
-        $status = 'FAIL'
-        $details = $_.Exception.Message
-        Write-Host ("  [FAIL] {0}: {1}" -f $suite, $details) -ForegroundColor Red
-    }
-    $sw.Stop()
-    $results.Add([pscustomobject]@{
-        Name           = $suite
-        Status         = $status
-        ElapsedSeconds = $sw.Elapsed.TotalSeconds
-        Details        = $details
-    })
+}
+finally {
+    Exit-TestRamScratch -Handle $ramScratch -Quiet:$QuietPass
+    if ($null -eq $savedOrderEnv) { Remove-Item Env:\AGY_TEST_ORDER -ErrorAction SilentlyContinue } else { $env:AGY_TEST_ORDER = $savedOrderEnv }
+    if ($null -eq $savedSeedEnv) { Remove-Item Env:\AGY_TEST_SEED -ErrorAction SilentlyContinue } else { $env:AGY_TEST_SEED = $savedSeedEnv }
 }
 
 $totalSw.Stop()
@@ -293,6 +324,8 @@ $summary = Write-PerfBudgetSummary `
     -Results @($results.ToArray()) `
     -TotalElapsedSeconds $totalSw.Elapsed.TotalSeconds `
     -JsonReport $JsonReport `
+    -OrderMode $orderCfg.Mode `
+    -OrderSeed $orderCfg.Seed `
     -QuietPass:$QuietPass
 
 if ($summary.TotalFailed -gt 0) {

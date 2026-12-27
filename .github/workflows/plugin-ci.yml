@@ -151,8 +151,52 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $runner = '${{ inputs.test_runner }}'
           $extra = @('${{ inputs.extra_runner_args }}'.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+          $defaultReport = Join-Path $env:RUNNER_TEMP 'ci-report.json'
+          $hasJsonReport = $false
+          $reportPath = $defaultReport
+          for ($i = 0; $i -lt $extra.Count; $i++) {
+            $tok = $extra[$i]
+            if ($tok -imatch '^-JsonReport$') {
+              $hasJsonReport = $true
+              if (($i + 1) -lt $extra.Count -and (-not $extra[$i + 1].StartsWith('-'))) {
+                $reportPath = $extra[$i + 1]
+              }
+              break
+            }
+            elseif ($tok -imatch '^-JsonReport:(.+)$') {
+              $hasJsonReport = $true
+              $reportPath = $Matches[1].Trim('"', "'")
+              break
+            }
+          }
+          if (-not $hasJsonReport) {
+            $extra += @('-JsonReport', $defaultReport)
+          }
+          $global:LASTEXITCODE = 0
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -CiOnly @extra
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY) -and [System.IO.File]::Exists($reportPath)) {
+            try {
+              $rep = ([System.IO.File]::ReadAllText($reportPath)) | ConvertFrom-Json
+              $modeProp = $rep.PSObject.Properties['orderMode']
+              $seedProp = $rep.PSObject.Properties['orderSeed']
+              $modeVal = if ($null -ne $modeProp) { [string]$modeProp.Value } else { '' }
+              $seedVal = if ($null -ne $seedProp -and $null -ne $seedProp.Value) { [string]$seedProp.Value } else { '' }
+              if (-not [string]::IsNullOrWhiteSpace($modeVal) -and -not [string]::IsNullOrWhiteSpace($seedVal)) {
+                $summaryLines = @(
+                  "### Test Order Replay (${{ inputs.plugin_id }})",
+                  "- Mode: ``$modeVal`` | Seed: ``$seedVal``",
+                  "- Replay: ``powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -Order $modeVal -OrderSeed $seedVal``",
+                  ""
+                )
+                [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summaryLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+              }
+            }
+            catch {
+              Write-Host "Notice: unable to parse CI report '$reportPath' for step summary: $($_.Exception.Message)"
+            }
+          }
+          if ($exitCode -ne 0) { exit $exitCode }
 
       - name: Upload browser UI failure artifacts
         if: failure()
