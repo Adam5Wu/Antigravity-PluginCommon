@@ -128,13 +128,13 @@ test('headlessBrowser drives real Chromium interactions, hit-tests, diagnostics,
   <input id="inp" type="text" value="" />
   <select id="sel"><option value="a">A</option><option value="b">B</option></select>
   <input id="chk" type="checkbox" />
-  <div id="out"></div>
+  <div id="out" style="overflow-wrap:anywhere;"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>`, { contentType: 'text/html; charset=utf-8' }));
   app.page('/app.js', () => new MockResponse(`
 const out = document.getElementById('out');
-const state = { clicks: 0, shift: false, wheel: 0, pasted: '' };
+const state = { clicks: 0, shift: false, wheel: 0, wheelShift: false, pasted: '' };
 const render = () => { out.textContent = JSON.stringify(state); };
 document.getElementById('btn-ok').addEventListener('click', async (ev) => {
   state.clicks += 1;
@@ -147,6 +147,7 @@ document.getElementById('btn-ok').addEventListener('click', async (ev) => {
 document.getElementById('inp').addEventListener('wheel', (ev) => {
   ev.preventDefault();
   state.wheel += ev.deltaY < 0 ? 1 : -1;
+  if (ev.shiftKey) state.wheelShift = true;
   render();
 }, { passive: false });
 document.getElementById('inp').addEventListener('paste', (ev) => {
@@ -191,7 +192,7 @@ render();
     // Fill, wheel, paste, selectOption, checkbox, and theme-change host message
     await page.fill('#inp', 'hello');
     assert.equal(await page.getValue('#inp'), 'hello');
-    await page.wheel('#inp', -120);
+    await page.wheel('#inp', -120, { shift: true });
     await page.paste('#inp', '192.168.1.5-20');
     await page.selectOption('#sel', 'b');
     assert.equal(await page.getValue('#sel'), 'b');
@@ -202,6 +203,7 @@ render();
 
     const finalState = JSON.parse(await page.getText('#out'));
     assert.equal(finalState.wheel, 1);
+    assert.equal(finalState.wheelShift, true);
     assert.equal(finalState.pasted, '192.168.1.5-20');
 
     await page.assertClean();

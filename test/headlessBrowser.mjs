@@ -631,15 +631,17 @@ class BrowserPage {
     await sleep(15);
   }
 
-  async wheel(selector, deltaY) {
+  async wheel(selector, deltaY, { shift = false, ctrl = false, alt = false } = {}) {
     const pt = await this.#resolveActionTarget(selector, {
       requireEnabled: false,
       checkHitTest: true,
     });
+    const modifiers = (alt ? 1 : 0) | (ctrl ? 2 : 0) | (shift ? 8 : 0);
     await this.#send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: pt.x,
       y: pt.y,
+      modifiers,
     });
     await this.#send('Input.dispatchMouseEvent', {
       type: 'mouseWheel',
@@ -647,6 +649,7 @@ class BrowserPage {
       y: pt.y,
       deltaX: 0,
       deltaY,
+      modifiers,
     });
     await sleep(20);
   }
