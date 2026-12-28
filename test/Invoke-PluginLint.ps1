@@ -61,9 +61,9 @@ function ConvertTo-TokenArray {
         }
     }
     if ($list.Count -eq 0) {
-        return @($DefaultValues)
+        return ,([string[]]@($DefaultValues))
     }
-    return @($list.ToArray())
+    return ,([string[]]$list.ToArray())
 }
 
 $ran = New-Object System.Collections.Generic.List[string]
@@ -90,7 +90,7 @@ if ($null -eq $psaMod -and $InstallMissingTools) {
 
 if ($null -ne $psaMod) {
     Import-Module PSScriptAnalyzer
-    $psTargetRoots = ConvertTo-TokenArray -RawValues $PsPaths -DefaultValues @('.')
+    [string[]]$psTargetRoots = @(ConvertTo-TokenArray -RawValues $PsPaths -DefaultValues @('.'))
     $psFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     $seenPs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -143,7 +143,7 @@ else {
     Join-Path $sharedRoot 'lint\eslint.config.mjs'
 }
 
-$effEslintTargets = ConvertTo-TokenArray -RawValues $EslintTargets -DefaultValues @('.')
+[string[]]$effEslintTargets = @(ConvertTo-TokenArray -RawValues $EslintTargets -DefaultValues @('.'))
 $eslintBin = $null
 foreach ($cand in @('eslint.cmd', 'eslint.exe', 'eslint')) {
     $cmd = Get-Command $cand -ErrorAction SilentlyContinue
@@ -195,7 +195,7 @@ if ($HasPython) {
     else {
         Join-Path $sharedRoot 'lint\ruff.toml'
     }
-    $effPyTargets = ConvertTo-TokenArray -RawValues $PythonPaths -DefaultValues @('tools', 'tests')
+    [string[]]$effPyTargets = @(ConvertTo-TokenArray -RawValues $PythonPaths -DefaultValues @('tools', 'tests'))
     $ruffExe = Resolve-RuffCommand -Optional
     if ([string]::IsNullOrWhiteSpace($ruffExe) -and $InstallMissingTools) {
         $pyExe = Resolve-PythonToolCommand

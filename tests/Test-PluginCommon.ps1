@@ -624,6 +624,70 @@ try {
             $psLint.Dispose()
         }
 
+        # Single-element multi-char target arrays must NOT unroll into per-character args on splat
+        $splatProbe = Join-Path $tempRoot 'lint_splat_probe'
+        $mockBin = Join-Path $splatProbe 'bin'
+        $toolsSub = Join-Path $splatProbe 'tools'
+        $sidecarsSub = Join-Path $splatProbe 'sidecars'
+        $psSub = Join-Path $splatProbe 'ps_probe'
+        foreach ($d in @($mockBin, $toolsSub, $sidecarsSub, $psSub)) {
+            [void][System.IO.Directory]::CreateDirectory($d)
+        }
+        [System.IO.File]::WriteAllText((Join-Path $psSub 'ok.ps1'), "Write-Output 'ok'`r`n", $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $toolsSub 'mod.py'), "VALUE = 1`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $sidecarsSub 'app.mjs'), "export const v = 1;`n", $utf8NoBom)
+
+        $eslintLog = Join-Path $splatProbe 'eslint_args.txt'
+        $ruffLog = Join-Path $splatProbe 'ruff_args.txt'
+        $mockEslint = Join-Path $mockBin 'eslint.cmd'
+        $mockRuff = Join-Path $mockBin 'ruff.cmd'
+        [System.IO.File]::WriteAllText($mockEslint, "@echo off`r`n>""$eslintLog"" (for %%A in (%*) do echo [%%~A])`r`nexit /b 0`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($mockRuff, "@echo off`r`n>""$ruffLog"" (for %%A in (%*) do echo [%%~A])`r`nexit /b 0`r`n", $utf8NoBom)
+
+        $savedPath = [System.Environment]::GetEnvironmentVariable('PATH', 'Process')
+        $savedRuff = [System.Environment]::GetEnvironmentVariable('RUFF_PATH', 'Process')
+        $psSplat = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $env:PATH = "$mockBin;$savedPath"
+            $env:RUFF_PATH = $mockRuff
+
+            $null = $psSplat.AddScript({
+                param($PathToRun, $NamedParams)
+                $global:LASTEXITCODE = 0
+                & $PathToRun @NamedParams
+            }).AddArgument($lintScript).AddArgument(@{
+                RepoRoot          = $splatProbe
+                PsaSettingsPath   = (Join-Path $repoRoot 'lint\PSScriptAnalyzerSettings.psd1')
+                EslintConfig      = (Join-Path $repoRoot 'lint\eslint.config.mjs')
+                RuffConfigPath    = (Join-Path $repoRoot 'lint\ruff.toml')
+                PsPaths           = @('ps_probe')
+                EslintTargets     = @('sidecars')
+                HasPython         = $true
+                PythonPaths       = @('tools')
+                AllowMissingTools = $true
+            })
+            $null = $psSplat.Invoke()
+            $splatErrs = @($psSplat.Streams.Error | ForEach-Object { $_.Exception.Message })
+            $splatEcVar = $psSplat.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+            $splatEc = if ($null -ne $splatEcVar) { [int]$splatEcVar } else { 0 }
+            if ($splatErrs.Count -gt 0 -and $splatEc -eq 0) { $splatEc = 1 }
+            Assert-Equal $splatEc 0 ("Single-element lint target probe should pass: $($splatErrs -join ' ')")
+
+            Assert-True ([System.IO.File]::Exists($eslintLog)) 'Mock eslint executed'
+            Assert-True ([System.IO.File]::Exists($ruffLog)) 'Mock ruff executed'
+            $eslintTokens = @([System.IO.File]::ReadAllLines($eslintLog) | ForEach-Object { $_.Trim() })
+            $ruffTokens = @([System.IO.File]::ReadAllLines($ruffLog) | ForEach-Object { $_.Trim() })
+            Assert-True ($eslintTokens -contains '[sidecars]') ("ESLint must receive 'sidecars' as single token, got: $($eslintTokens -join ', ')")
+            Assert-True (-not ($eslintTokens -contains '[s]')) 'ESLint must not split single-element target into chars'
+            Assert-True ($ruffTokens -contains '[tools]') ("Ruff must receive 'tools' as single token, got: $($ruffTokens -join ', ')")
+            Assert-True (-not ($ruffTokens -contains '[t]')) 'Ruff must not split single-element target into chars'
+        }
+        finally {
+            $psSplat.Dispose()
+            [System.Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+            [System.Environment]::SetEnvironmentVariable('RUFF_PATH', $savedRuff, 'Process')
+        }
+
         # Matrix runner PASS / SKIP / FAIL propagation
         $matDir = Join-Path $tempRoot 'matrix_probe'
         [void][System.IO.Directory]::CreateDirectory($matDir)
