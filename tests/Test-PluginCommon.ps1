@@ -647,6 +647,7 @@ try {
         $savedPath = [System.Environment]::GetEnvironmentVariable('PATH', 'Process')
         $savedRuff = [System.Environment]::GetEnvironmentVariable('RUFF_PATH', 'Process')
         $psSplat = [System.Management.Automation.PowerShell]::Create()
+        $psMulti = [System.Management.Automation.PowerShell]::Create()
         try {
             $env:PATH = "$mockBin;$savedPath"
             $env:RUFF_PATH = $mockRuff
@@ -673,17 +674,57 @@ try {
             if ($splatErrs.Count -gt 0 -and $splatEc -eq 0) { $splatEc = 1 }
             Assert-Equal $splatEc 0 ("Single-element lint target probe should pass: $($splatErrs -join ' ')")
 
-            Assert-True ([System.IO.File]::Exists($eslintLog)) 'Mock eslint executed'
-            Assert-True ([System.IO.File]::Exists($ruffLog)) 'Mock ruff executed'
+            Assert-True ([System.IO.File]::Exists($eslintLog)) 'Mock eslint executed (single)'
+            Assert-True ([System.IO.File]::Exists($ruffLog)) 'Mock ruff executed (single)'
             $eslintTokens = @([System.IO.File]::ReadAllLines($eslintLog) | ForEach-Object { $_.Trim() })
             $ruffTokens = @([System.IO.File]::ReadAllLines($ruffLog) | ForEach-Object { $_.Trim() })
             Assert-True ($eslintTokens -contains '[sidecars]') ("ESLint must receive 'sidecars' as single token, got: $($eslintTokens -join ', ')")
             Assert-True (-not ($eslintTokens -contains '[s]')) 'ESLint must not split single-element target into chars'
             Assert-True ($ruffTokens -contains '[tools]') ("Ruff must receive 'tools' as single token, got: $($ruffTokens -join ', ')")
             Assert-True (-not ($ruffTokens -contains '[t]')) 'Ruff must not split single-element target into chars'
+
+            [System.IO.File]::Delete($eslintLog)
+            [System.IO.File]::Delete($ruffLog)
+
+            # Multi-element comma-separated strings must expand into separate tokens (never joined into 'py test tests')
+            $null = $psMulti.AddScript({
+                param($PathToRun, $NamedParams)
+                $global:LASTEXITCODE = 0
+                & $PathToRun @NamedParams
+            }).AddArgument($lintScript).AddArgument(@{
+                RepoRoot          = $splatProbe
+                PsaSettingsPath   = (Join-Path $repoRoot 'lint\PSScriptAnalyzerSettings.psd1')
+                EslintConfig      = (Join-Path $repoRoot 'lint\eslint.config.mjs')
+                RuffConfigPath    = (Join-Path $repoRoot 'lint\ruff.toml')
+                PsPaths           = @('ps_probe')
+                EslintTargets     = 'js,ui,test,tests'
+                HasPython         = $true
+                PythonPaths       = 'py,test,tests'
+                AllowMissingTools = $true
+            })
+            $null = $psMulti.Invoke()
+            $multiErrs = @($psMulti.Streams.Error | ForEach-Object { $_.Exception.Message })
+            $multiEcVar = $psMulti.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+            $multiEc = if ($null -ne $multiEcVar) { [int]$multiEcVar } else { 0 }
+            if ($multiErrs.Count -gt 0 -and $multiEc -eq 0) { $multiEc = 1 }
+            Assert-Equal $multiEc 0 ("Multi-element lint target probe should pass: $($multiErrs -join ' ')")
+
+            Assert-True ([System.IO.File]::Exists($eslintLog)) 'Mock eslint executed (multi)'
+            Assert-True ([System.IO.File]::Exists($ruffLog)) 'Mock ruff executed (multi)'
+            $eslintMulti = @([System.IO.File]::ReadAllLines($eslintLog) | ForEach-Object { $_.Trim() })
+            $ruffMulti = @([System.IO.File]::ReadAllLines($ruffLog) | ForEach-Object { $_.Trim() })
+            foreach ($expectedE in @('[js]', '[ui]', '[test]', '[tests]')) {
+                Assert-True ($eslintMulti -contains $expectedE) ("ESLint multi-target missing ${expectedE}: $($eslintMulti -join ', ')")
+            }
+            Assert-True (-not ($eslintMulti -contains '[js ui test tests]')) 'ESLint multi-target must not collapse into single joined arg'
+            foreach ($expectedR in @('[py]', '[test]', '[tests]')) {
+                Assert-True ($ruffMulti -contains $expectedR) ("Ruff multi-target missing ${expectedR}: $($ruffMulti -join ', ')")
+            }
+            Assert-True (-not ($ruffMulti -contains '[py test tests]')) 'Ruff multi-target must not collapse into single joined arg'
         }
         finally {
             $psSplat.Dispose()
+            $psMulti.Dispose()
             [System.Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
             [System.Environment]::SetEnvironmentVariable('RUFF_PATH', $savedRuff, 'Process')
         }
