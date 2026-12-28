@@ -15,7 +15,7 @@ Every repository test runner uses `shared/test/TestRunnerCore.ps1` (`Invoke-AgyT
 | `-NoRamTemp` | Disables automatic CRB RAMDisk scratch redirection and keeps system temporary directories. |
 | `-JsonReport` | Writes structured timing, pass, fail, skip, order metadata, and budget-breach results to a JSON file. |
 | `-QuietPass` | Suppresses verbose output from passing suites while preserving failure details and budget warnings. |
-| `-CiOnly` | Restricts execution to host-independent suites suitable for GitHub Actions without host SDK or kernel driver installs. |
+| `-CiOnly` | Reserved for GitHub Actions CI to restrict execution to host-independent suites without host SDK or kernel driver installs; local development runs the full suite by default. |
 
 ## Order-Independent Execution and Scheduling
 
@@ -38,9 +38,9 @@ Local test runners automatically acquire an isolated ephemeral scratch directory
 
 Every test runner invocation finishes by calling `Write-PerfBudgetSummary` from `shared/test/TestPerfBudget.ps1`, which prints a slowest-first summary table listing each sub-suite, its status, elapsed seconds, and summary details alongside overall pass, fail, and skip counts.
 
-- Keep total suite wall-clock runtime at or below 180 seconds.
-- Keep each individual sub-suite runtime at or below 30 seconds.
-- When either threshold is exceeded, the summary emits a `[PERF-BUDGET]` warning banner as an advisory diagnostic to guide suite splitting, fixture caching, or parallel execution.
+- Keep total suite wall-clock runtime at or below the 180-second soft target. Runs exceeding 180 seconds pass without a `[PERF-BUDGET]` breach when parallel execution achieves average parallel utilization above 85% (`cumulativeElapsedSeconds / (totalElapsedSeconds * parallelWorkers) > 0.85`).
+- Keep each individual sub-suite runtime at or below 60 seconds during normal parallel execution before mandatory performance optimization triage (and at or below 45 seconds when timing an individual sub-suite in isolation during optimization).
+- When the 180-second total budget is breached without parallel-utilization exemption, or when any sub-suite exceeds 60 seconds, the summary emits a `[PERF-BUDGET]` warning banner as an advisory diagnostic to guide suite splitting, fixture caching, or parallel execution. Local runs execute the full suite by default (skipping redundant `-CiOnly` runs locally), while `-CiOnly` is reserved for GitHub Actions CI.
 
 ## Isolation, Encoding, CLI Discovery, and Packaging Checks
 

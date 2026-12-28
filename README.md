@@ -40,13 +40,13 @@ Documentation, testing standards, and release history are maintained in [DOCS_ST
 
 ## Testing
 
-Run the local verification suite from Windows PowerShell 5.1 to validate encoding, PowerShell AST syntax, unit tests across all three runtimes, and available linters:
+Run the full local verification suite from Windows PowerShell 5.1 by default to validate encoding, PowerShell AST syntax, unit tests across all three runtimes, browser UI integration, and available linters:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1
 ```
 
-Pass `-CiOnly` for host-independent checks, `-Order` and `-OrderSeed` for deterministic test ordering or replay, `-NoRamTemp` to skip RAMDisk scratch redirection, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
+Reserve `-CiOnly` for GitHub Actions CI (host-independent checks); locally, run the full suite by default. Pass `-Order` and `-OrderSeed` for deterministic test ordering or replay, `-NoRamTemp` to skip RAMDisk scratch redirection, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
 
 ## License
 

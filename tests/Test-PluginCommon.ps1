@@ -373,11 +373,12 @@ try {
         $reportPath = Join-Path $tempRoot 'perf-report.json'
         $sampleResults = @(
             [pscustomobject]@{ Name = 'FastSuite'; Status = 'PASS'; ElapsedSeconds = 0.5; Details = 'ok' },
-            [pscustomobject]@{ Name = 'SlowSuite'; Status = 'PASS'; ElapsedSeconds = 35.2; Details = 'slow' }
+            [pscustomobject]@{ Name = 'ContendedSuite'; Status = 'PASS'; ElapsedSeconds = 42.0; Details = 'contended' },
+            [pscustomobject]@{ Name = 'SlowSuite'; Status = 'PASS'; ElapsedSeconds = 65.2; Details = 'slow' }
         )
         $summary = Write-PerfBudgetSummary -Results $sampleResults -JsonReport $reportPath -OrderMode 'shuffle' -OrderSeed 987654 -WarningAction SilentlyContinue
-        Assert-True $summary.BudgetBreached 'Budget breach detected'
-        Assert-Equal $summary.SlowSuites.Count 1 'One slow suite detected'
+        Assert-True $summary.BudgetBreached 'Budget breach detected above 60s'
+        Assert-Equal $summary.SlowSuites.Count 1 'Only SlowSuite (>60s) flagged; 42s parallel suite stays within budget'
         Assert-Equal $summary.OrderMode 'shuffle' 'Summary exposes OrderMode'
         Assert-Equal $summary.OrderSeed 987654 'Summary exposes OrderSeed'
         Assert-True ([System.IO.File]::Exists($reportPath)) 'JSON report written'
@@ -385,6 +386,29 @@ try {
         Assert-Equal $parsedReport.suites[0].Name 'SlowSuite' 'Slowest-first sort in JSON report'
         Assert-Equal $parsedReport.orderMode 'shuffle' 'JSON report includes camelCase orderMode'
         Assert-Equal ([int]$parsedReport.orderSeed) 987654 'JSON report includes camelCase orderSeed'
+
+        # Parallel utilization > 85% exempts 180s total wall-time budget
+        $exemptReportPath = Join-Path $tempRoot 'perf-exempt.json'
+        $exemptSuites = 1..15 | ForEach-Object {
+            [pscustomobject]@{ Name = "S_$_"; Status = 'PASS'; ElapsedSeconds = 48.0; Details = 'ok' }
+        }
+        $exemptSummary = Write-PerfBudgetSummary -Results $exemptSuites -TotalElapsedSeconds 200.0 -ParallelWorkers 4 -JsonReport $exemptReportPath -QuietPass
+        Assert-True (-not $exemptSummary.BudgetBreached) 'Parallel utilization > 85% (720/(200*4)=0.90) exempts >180s total time'
+        Assert-Equal $exemptSummary.CumulativeElapsedSeconds 720.0 'Cumulative seconds recorded'
+        Assert-Equal $exemptSummary.ParallelWorkers 4 'ParallelWorkers recorded'
+        Assert-Equal $exemptSummary.ParallelUtilization 0.9 'Parallel utilization 0.90 computed'
+        $parsedExempt = ([System.IO.File]::ReadAllText($exemptReportPath)) | ConvertFrom-Json
+        Assert-True (-not [bool]$parsedExempt.budgetBreached) 'JSON report records budgetBreached=false when exempt'
+        Assert-Equal ([double]$parsedExempt.cumulativeElapsedSeconds) 720.0 'JSON report includes cumulativeElapsedSeconds'
+        Assert-Equal ([int]$parsedExempt.parallelWorkers) 4 'JSON report includes parallelWorkers'
+        Assert-Equal ([double]$parsedExempt.parallelUtilization) 0.9 'JSON report includes parallelUtilization'
+
+        $nonExemptSuites = 1..10 | ForEach-Object {
+            [pscustomobject]@{ Name = "S_$_"; Status = 'PASS'; ElapsedSeconds = 50.0; Details = 'ok' }
+        }
+        $nonExemptSummary = Write-PerfBudgetSummary -Results $nonExemptSuites -TotalElapsedSeconds 200.0 -ParallelWorkers 4 -QuietPass -WarningAction SilentlyContinue
+        Assert-True $nonExemptSummary.BudgetBreached 'Parallel utilization <= 85% (500/(200*4)=0.625) does not exempt >180s total time'
+        Assert-Equal $nonExemptSummary.ParallelUtilization 0.625 'Parallel utilization 0.625 computed'
     }
 
     Register-TestCase 'TestEnvResolvers: Resolve-TestOrderConfig, Get-OrderedTestItems & Invoke-OrderedTestCases' {

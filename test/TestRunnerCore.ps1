@@ -553,8 +553,9 @@ function Invoke-AgyTestSuiteMatrix {
         [Parameter(Mandatory = $false)][switch]$CiOnly,
         [Parameter(Mandatory = $false)][int]$MaxWorkers = 0,
         [Parameter(Mandatory = $false)][string]$OrderSalt = 'runner-outer',
-        [Parameter(Mandatory = $false)][double]$SuiteBudgetSeconds = 30.0,
+        [Parameter(Mandatory = $false)][double]$SuiteBudgetSeconds = 60.0,
         [Parameter(Mandatory = $false)][double]$TotalBudgetSeconds = 180.0,
+        [Parameter(Mandatory = $false)][double]$MinParallelUtilization = 0.85,
         [Parameter(Mandatory = $false)][switch]$FailFast,
         [Parameter(Mandatory = $false)][string[]]$DrivePool = @(),
         [Parameter(Mandatory = $false)][string]$DrivePoolEnvVar = 'CRB_TEST_DRIVE_POOL',
@@ -581,6 +582,7 @@ function Invoke-AgyTestSuiteMatrix {
     $results = New-Object System.Collections.Generic.List[object]
     $runningWorkers = New-Object System.Collections.Generic.List[object]
     $slotCacheDirs = New-Object System.Collections.Generic.List[string]
+    $parallelWorkersUsed = 1
     $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
 
     try {
@@ -667,6 +669,12 @@ function Invoke-AgyTestSuiteMatrix {
         if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
         if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
             $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))
+        }
+        $parallelWorkersUsed = if ($useParallel -and $parallelQueue.Count -gt 1) {
+            [Math]::Max(1, [Math]::Min($effMaxWorkers, $parallelQueue.Count))
+        }
+        else {
+            1
         }
 
         $warmModCacheSrc = $null
@@ -982,6 +990,8 @@ function Invoke-AgyTestSuiteMatrix {
         -TotalBudgetSeconds $TotalBudgetSeconds `
         -SuiteBudgetSeconds $SuiteBudgetSeconds `
         -TotalElapsedSeconds $overallSw.Elapsed.TotalSeconds `
+        -ParallelWorkers $parallelWorkersUsed `
+        -MinParallelUtilization $MinParallelUtilization `
         -JsonReport $JsonReport `
         -OrderMode $effOrderMode `
         -OrderSeed $effOrderSeed `

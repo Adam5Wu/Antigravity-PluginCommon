@@ -13,14 +13,18 @@ function New-PerfBudgetTracker {
         [double]$TotalBudgetSeconds = 180.0,
 
         [Parameter(Mandatory = $false)]
-        [double]$SuiteBudgetSeconds = 30.0
+        [double]$SuiteBudgetSeconds = 60.0,
+
+        [Parameter(Mandatory = $false)]
+        [double]$MinParallelUtilization = 0.85
     )
 
     return [pscustomobject]@{
-        Stopwatch          = [System.Diagnostics.Stopwatch]::StartNew()
-        Entries            = (New-Object System.Collections.Generic.List[object])
-        TotalBudgetSeconds = $TotalBudgetSeconds
-        SuiteBudgetSeconds = $SuiteBudgetSeconds
+        Stopwatch              = [System.Diagnostics.Stopwatch]::StartNew()
+        Entries                = (New-Object System.Collections.Generic.List[object])
+        TotalBudgetSeconds     = $TotalBudgetSeconds
+        SuiteBudgetSeconds     = $SuiteBudgetSeconds
+        MinParallelUtilization = $MinParallelUtilization
     }
 }
 
@@ -79,10 +83,18 @@ function Write-PerfBudgetSummary {
         [double]$TotalBudgetSeconds = 180.0,
 
         [Parameter(Mandatory = $false)]
-        [double]$SuiteBudgetSeconds = 30.0,
+        [double]$SuiteBudgetSeconds = 60.0,
 
         [Parameter(Mandatory = $false)]
         [double]$TotalElapsedSeconds = -1.0,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(1, 1024)]
+        [int]$ParallelWorkers = 1,
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(0.0, 1.0)]
+        [double]$MinParallelUtilization = 0.85,
 
         [Parameter(Mandatory = $false)]
         [string]$JsonReport = '',
@@ -139,8 +151,17 @@ function Write-PerfBudgetSummary {
         }
     }
 
-    $wallSeconds = if ($TotalElapsedSeconds -ge 0.0) { [math]::Round($TotalElapsedSeconds, 3) } else { [math]::Round($sumElapsed, 3) }
-    $totalBreached = $wallSeconds -gt $TotalBudgetSeconds
+    $cumulativeSeconds = [math]::Round($sumElapsed, 3)
+    $wallSeconds = if ($TotalElapsedSeconds -ge 0.0) { [math]::Round($TotalElapsedSeconds, 3) } else { $cumulativeSeconds }
+    $parallelUtilization = if ($ParallelWorkers -gt 1 -and $wallSeconds -gt 0.0) {
+        [math]::Round($sumElapsed / ($wallSeconds * $ParallelWorkers), 4)
+    }
+    else {
+        $null
+    }
+    $totalExceeded = $wallSeconds -gt $TotalBudgetSeconds
+    $utilizationExempt = ($ParallelWorkers -gt 1) -and ($null -ne $parallelUtilization) -and ($parallelUtilization -gt $MinParallelUtilization)
+    $totalBreached = $totalExceeded -and (-not $utilizationExempt)
     $budgetBreached = $totalBreached -or ($slowSuites.Count -gt 0)
 
     $effOrderMode = if (-not [string]::IsNullOrWhiteSpace($OrderMode)) {
@@ -183,13 +204,25 @@ function Write-PerfBudgetSummary {
             Write-Host ('{0,-32} {1,-8} {2,10:F2}  {3}' -f $row.Name, $row.Status, $row.ElapsedSeconds, $row.Details) -ForegroundColor $color
         }
         Write-Host ('Total wall time: {0:F2}s (budget <= {1:F0}s) | Passed: {2} | Failed: {3} | Skipped: {4}' -f $wallSeconds, $TotalBudgetSeconds, $totalPassed, $totalFailed, $totalSkipped) -ForegroundColor Cyan
+        if ($ParallelWorkers -gt 1 -and $null -ne $parallelUtilization) {
+            $utilPct = [math]::Round($parallelUtilization * 100.0, 1)
+            $minUtilPct = [math]::Round($MinParallelUtilization * 100.0, 0)
+            Write-Host ('Cumulative suite time: {0:F2}s | Parallel utilization: {1:F1}% across {2} workers (exemption > {3:F0}%)' -f $cumulativeSeconds, $utilPct, $ParallelWorkers, $minUtilPct) -ForegroundColor Cyan
+        }
     }
 
     if ($slowSuites.Count -gt 0) {
         $offenders = ($slowSuites | ForEach-Object { "$($_.Name) ($('{0:F2}' -f $_.ElapsedSeconds)s)" }) -join ', '
         Write-Warning "[PERF-BUDGET] Sub-suite(s) exceeded ${SuiteBudgetSeconds}s budget: $offenders"
     }
-    if ($totalBreached) {
+    if ($totalExceeded -and $utilizationExempt) {
+        if (-not $QuietPass -or $totalFailed -gt 0) {
+            $utilPct = [math]::Round($parallelUtilization * 100.0, 1)
+            $minUtilPct = [math]::Round($MinParallelUtilization * 100.0, 0)
+            Write-Host ("[PERF-INFO] Total run time ({0:F2}s) exceeded {1:F0}s target, exempted by {2:F1}% parallel utilization (> {3:F0}% across {4} workers)." -f $wallSeconds, $TotalBudgetSeconds, $utilPct, $minUtilPct, $ParallelWorkers) -ForegroundColor Green
+        }
+    }
+    elseif ($totalBreached) {
         Write-Warning "[PERF-BUDGET] Total run time ($('{0:F2}' -f $wallSeconds)s) exceeded ${TotalBudgetSeconds}s budget."
     }
 
@@ -200,29 +233,37 @@ function Write-PerfBudgetSummary {
             [void][System.IO.Directory]::CreateDirectory($reportParent)
         }
         $payload = [ordered]@{
-            totalElapsedSeconds = $wallSeconds
-            totalBudgetSeconds  = $TotalBudgetSeconds
-            suiteBudgetSeconds  = $SuiteBudgetSeconds
-            budgetBreached      = $budgetBreached
-            totalPassed         = $totalPassed
-            totalFailed         = $totalFailed
-            totalSkipped        = $totalSkipped
-            orderMode           = $effOrderMode
-            orderSeed           = $effOrderSeed
-            suites              = @($sorted)
+            totalElapsedSeconds      = $wallSeconds
+            cumulativeElapsedSeconds = $cumulativeSeconds
+            parallelWorkers          = $ParallelWorkers
+            parallelUtilization      = $parallelUtilization
+            minParallelUtilization   = $MinParallelUtilization
+            totalBudgetSeconds       = $TotalBudgetSeconds
+            suiteBudgetSeconds       = $SuiteBudgetSeconds
+            budgetBreached           = $budgetBreached
+            totalPassed              = $totalPassed
+            totalFailed              = $totalFailed
+            totalSkipped             = $totalSkipped
+            orderMode                = $effOrderMode
+            orderSeed                = $effOrderSeed
+            suites                   = @($sorted)
         }
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($reportFull, ($payload | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
     }
 
     return [pscustomobject]@{
-        TotalElapsedSeconds = $wallSeconds
-        BudgetBreached      = $budgetBreached
-        SlowSuites          = @($slowSuites.ToArray())
-        TotalPassed         = $totalPassed
-        TotalFailed         = $totalFailed
-        TotalSkipped        = $totalSkipped
-        OrderMode           = $effOrderMode
-        OrderSeed           = $effOrderSeed
+        TotalElapsedSeconds      = $wallSeconds
+        CumulativeElapsedSeconds = $cumulativeSeconds
+        ParallelWorkers          = $ParallelWorkers
+        ParallelUtilization      = $parallelUtilization
+        MinParallelUtilization   = $MinParallelUtilization
+        BudgetBreached           = $budgetBreached
+        SlowSuites               = @($slowSuites.ToArray())
+        TotalPassed              = $totalPassed
+        TotalFailed              = $totalFailed
+        TotalSkipped             = $totalSkipped
+        OrderMode                = $effOrderMode
+        OrderSeed                = $effOrderSeed
     }
 }
