@@ -57,6 +57,7 @@ Each plugin's verification suite must also validate standalone release packaging
 Each plugin includes a browser UI sub-suite powered by the shared zero-dependency Chrome DevTools Protocol driver and contract-faithful mock loader in `shared/test/`. These helpers stay outside runtime folders so release archives and installed plugin bundles never carry browser test code.
 
 - Render side-pane UIs at a 420x800 viewport and exercise real user workflows against the live loopback sidecar server.
+- Enforce the Antigravity `plugin://` classic-script invariant: sidecar UIs must serve bundled classic scripts rather than ES module script tags or CORS-mode module fetches, which the desktop host's custom scheme handler rejects at runtime. By default, `assertClean` in `test/headlessBrowser.mjs` inspects the DOM and CDP network events to fail on any module script element or CORS-mode script request unless a negative test explicitly passes `allowModuleScripts: true`.
 - Resolve the host SDK automatically on developer machines and fall back to the shared mock loader (`Resolve-SidecarSdkLoaderOrMockUri`) during CI runs where the desktop host is absent.
 - Honor the `ANTIGRAVITY_TEST_BROWSER` override when locating Chrome or Edge. Fail hard in CI if no browser binary exists; report skip locally only when no Chromium executable is installed.
 - Capture failure screenshots, DOM snapshots, and diagnostic logs under `AGY_BROWSER_ARTIFACT_DIR` so GitHub Actions uploads them automatically when a run fails.

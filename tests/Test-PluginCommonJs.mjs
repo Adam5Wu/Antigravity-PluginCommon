@@ -4,6 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+
+import {
+  buildClassicUiBundle,
+  createClassicUiBundleServer,
+} from '../js/classicUiBundle.mjs';
 
 import {
   constructSidecarApp,
@@ -992,6 +998,430 @@ const jsUnitCases = [
         { mode: 'reverse', seed: 77, salt: 'sub' }
       );
       assert.deepEqual(seenSubtests, ['sub-3', 'sub-1']);
+    },
+  },
+  {
+    name: 'classicUiBundle: bundles multi-file ESM DAG, executes via node:vm, and supports exposeGlobal',
+    fn: async () => {
+      const tmpRoot = makeTempDir('pc_bundle_dag_');
+      try {
+        const sharedUiDir = path.join(tmpRoot, 'shared', 'ui');
+        const sidecarDir = path.join(tmpRoot, 'sidecar');
+        const sidecarUiDir = path.join(sidecarDir, 'ui');
+        fs.mkdirSync(sharedUiDir, { recursive: true });
+        fs.mkdirSync(sidecarUiDir, { recursive: true });
+
+        fs.writeFileSync(
+          path.join(sharedUiDir, 'sharedUtil.js'),
+          [
+            "export const SHARED_TAG = 'shared-v1';",
+            'export async function asyncTag(prefix) {',
+            '  return `${prefix}:${SHARED_TAG}`;',
+            '}',
+            'export class Counter {',
+            '  constructor(start = 0) { this.n = start; }',
+            '  inc() { this.n += 1; return this.n; }',
+            '}',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        fs.writeFileSync(
+          path.join(sidecarUiDir, 'side.js'),
+          [
+            'globalThis.__sideEffectCount = (globalThis.__sideEffectCount || 0) + 1;',
+            'export const SIDE_FLAG = true;',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        fs.writeFileSync(
+          path.join(sidecarUiDir, 'reexport.js'),
+          [
+            "import './side.js';",
+            "export { SHARED_TAG as RENAMED_TAG, Counter } from '../../shared/ui/sharedUtil.js';",
+            'export const SINGLE = 10, MULTI = 20;',
+            'export const { a: objA, b = 99, ...objRest } = { a: 1, c: 3, d: 4 };',
+            'export const [arrFirst, , arrThird = 30, ...arrRest] = [7, 8, undefined, 9, 10];',
+            'function localOnly(x) { return x * 2; }',
+            'const secret = 42;',
+            'export { localOnly, secret as exportedSecret, };',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const entryPath = path.join(sidecarDir, 'app.js');
+        fs.writeFileSync(
+          entryPath,
+          [
+            "import './ui/side.js';",
+            'import {',
+            '  RENAMED_TAG,',
+            '  Counter as RenamedCounter,',
+            '  SINGLE,',
+            '  MULTI,',
+            '  objA,',
+            '  b,',
+            '  objRest,',
+            '  arrFirst,',
+            '  arrThird,',
+            '  arrRest,',
+            '  localOnly,',
+            '  exportedSecret,',
+            "} from './ui/reexport.js';",
+            "import { asyncTag } from '../shared/ui/sharedUtil.js';",
+            'export function getSummary() {',
+            '  const c = new RenamedCounter(5);',
+            '  return {',
+            '    tag: RENAMED_TAG,',
+            '    count: c.inc(),',
+            '    sum: SINGLE + MULTI,',
+            '    objA, b, objRest,',
+            '    arrFirst, arrThird, arrRest,',
+            '    doubled: localOnly(exportedSecret),',
+            '  };',
+            '}',
+            'export async function getAsyncSummary() {',
+            '  return await asyncTag(RENAMED_TAG);',
+            '}',
+            'export const APP_READY = true;',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const bundle = buildClassicUiBundle({
+          entryPath,
+          allowedRoots: [sidecarDir, sharedUiDir],
+          exposeGlobal: '__TEST_APP__',
+          banner: '/* classic-banner */',
+        });
+
+        assert.ok(bundle.code.startsWith('/* classic-banner */'));
+        assert.match(bundle.hash, /^[0-9a-f]{12}$/);
+        assert.equal(bundle.files.length, 4);
+        assert.ok(typeof bundle.maxMtimeMs === 'number' && bundle.maxMtimeMs > 0);
+
+        const ctx = vm.createContext({ console });
+        new vm.Script(bundle.code).runInContext(ctx);
+        assert.equal(ctx.__sideEffectCount, 1);
+        assert.equal(ctx.__TEST_APP__.APP_READY, true);
+        assert.deepEqual(JSON.parse(JSON.stringify(ctx.__TEST_APP__.getSummary())), {
+          tag: 'shared-v1',
+          count: 6,
+          sum: 30,
+          objA: 1,
+          b: 99,
+          objRest: { c: 3, d: 4 },
+          arrFirst: 7,
+          arrThird: 30,
+          arrRest: [9, 10],
+          doubled: 84,
+        });
+        assert.equal(await ctx.__TEST_APP__.getAsyncSummary(), 'shared-v1:shared-v1');
+
+        const noGlobalBundle = buildClassicUiBundle({
+          entryPath,
+          allowedRoots: [sidecarDir, sharedUiDir],
+        });
+        const cleanCtx = vm.createContext({ console });
+        new vm.Script(noGlobalBundle.code).runInContext(cleanCtx);
+        assert.equal(cleanCtx.__TEST_APP__, undefined);
+        assert.equal(cleanCtx.__sideEffectCount, 1);
+
+        for (const badGlobal of ['', '123bad', 'bad-name', 42, {}]) {
+          assert.throws(
+            () => buildClassicUiBundle({ entryPath, allowedRoots: [sidecarDir, sharedUiDir], exposeGlobal: badGlobal }),
+            TypeError
+          );
+        }
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'classicUiBundle: lexical scanner preserves comments, strings, nested templates, and regex/division',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_bundle_lex_');
+      try {
+        const entryPath = path.join(tmpRoot, 'lex.js');
+        fs.writeFileSync(
+          entryPath,
+          [
+            "// import { nope } from './nope.js'; export default 1;",
+            "/* export * from './nope.js'; import.meta.url */",
+            'const s1 = \'export default "str1"\';',
+            'const s2 = "import { bad } from \'./missing.js\'";',
+            'const tpl = `prefix ${ { a: "export default", b: `inner ${"import(\'x\')"}` }.a } suffix`;',
+            'const re1 = /import\\s+x[/]y/g;',
+            'const re2 = /[export/default]/i;',
+            'const divVal = (20 / 4) / 2;',
+            'function checkDivAfterRegex(x) {',
+            "  return x / 2 + (/export\\s+\\*/.test('export *') ? 1 : 0);",
+            '}',
+            'export const LEX_RESULT = {',
+            '  s1, s2, tpl,',
+            '  re1Ok: re1.test("import x/y"),',
+            '  re2Ok: re2.test("d"),',
+            '  divVal,',
+            '  check: checkDivAfterRegex(10),',
+            '};',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const bundle = buildClassicUiBundle({
+          entryPath,
+          allowedRoots: [tmpRoot],
+          exposeGlobal: '__LEX__',
+        });
+        const ctx = vm.createContext({});
+        new vm.Script(bundle.code).runInContext(ctx);
+        assert.deepEqual(JSON.parse(JSON.stringify(ctx.__LEX__.LEX_RESULT)), {
+          s1: 'export default "str1"',
+          s2: "import { bad } from './missing.js'",
+          tpl: 'prefix export default suffix',
+          re1Ok: true,
+          re2Ok: true,
+          divVal: 2.5,
+          check: 6,
+        });
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'classicUiBundle: createClassicUiBundleServer caches, rebuilds on transitive mtime change, and deduplicates case',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_bundle_srv_');
+      try {
+        const depPath = path.join(tmpRoot, 'dep.js');
+        const midPath = path.join(tmpRoot, 'mid.js');
+        const entryPath = path.join(tmpRoot, 'app.js');
+
+        fs.writeFileSync(depPath, 'globalThis.__depInit = (globalThis.__depInit || 0) + 1;\nexport const VAL = 1;\n', 'utf8');
+        fs.writeFileSync(
+          midPath,
+          process.platform === 'win32'
+            ? "import { VAL as V2 } from './Dep.js';\nexport const MID = V2 + 10;\n"
+            : "import { VAL as V2 } from './dep.js';\nexport const MID = V2 + 10;\n",
+          'utf8'
+        );
+        fs.writeFileSync(
+          entryPath,
+          "import { VAL } from './dep.js';\nimport { MID } from './mid.js';\nexport const OUT = VAL + MID;\n",
+          'utf8'
+        );
+
+        const server = createClassicUiBundleServer({
+          entryPath,
+          allowedRoots: [tmpRoot],
+          exposeGlobal: '__SRV__',
+          watchMtimes: true,
+        });
+        const b1 = server.getBundle();
+        assert.equal(server.getVersion(), b1.hash);
+        assert.equal(server.getBundle(), b1);
+        assert.equal(b1.files.length, 3, 'dep.js must not be bundled twice');
+
+        const ctx1 = vm.createContext({});
+        new vm.Script(b1.code).runInContext(ctx1);
+        assert.equal(ctx1.__depInit, 1);
+        assert.equal(ctx1.__SRV__.OUT, 12);
+
+        const staticServer = createClassicUiBundleServer({
+          entryPath,
+          allowedRoots: [tmpRoot],
+          exposeGlobal: '__SRV_STATIC__',
+          watchMtimes: false,
+        });
+        const sb1 = staticServer.getBundle();
+
+        // Update transitive dependency and advance mtime deterministically
+        fs.writeFileSync(depPath, 'globalThis.__depInit = (globalThis.__depInit || 0) + 1;\nexport const VAL = 100;\n', 'utf8');
+        const bumpedTime = new Date(Date.now() + 10_000);
+        fs.utimesSync(depPath, bumpedTime, bumpedTime);
+
+        const b2 = server.getBundle();
+        assert.notEqual(b2, b1);
+        assert.notEqual(b2.hash, b1.hash);
+        assert.equal(server.getVersion(), b2.hash);
+        const ctx2 = vm.createContext({});
+        new vm.Script(b2.code).runInContext(ctx2);
+        assert.equal(ctx2.__SRV__.OUT, 210);
+
+        // watchMtimes: false keeps returning cached bundle
+        assert.equal(staticServer.getBundle(), sb1);
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'classicUiBundle: fails closed on unsupported syntax, cycles, bad specifiers, and root traversal',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_bundle_err_');
+      try {
+        const rootDir = path.join(tmpRoot, 'allowed');
+        const outsideDir = path.join(tmpRoot, 'outside');
+        fs.mkdirSync(rootDir, { recursive: true });
+        fs.mkdirSync(outsideDir, { recursive: true });
+        fs.writeFileSync(path.join(rootDir, 'dep.js'), 'export const a = 1;\n', 'utf8');
+        fs.writeFileSync(path.join(outsideDir, 'secret.js'), 'export const s = 1;\n', 'utf8');
+
+        const badCases = [
+          { label: 'export default', code: 'export default 1;\n' },
+          { label: 'export *', code: "export * from './dep.js';\n" },
+          { label: 'export let', code: 'export let x = 1;\n' },
+          { label: 'export var', code: 'export var y = 2;\n' },
+          { label: 'import * as', code: "import * as ns from './dep.js';\n" },
+          { label: 'default import', code: "import Def from './dep.js';\n" },
+          { label: 'default + named import', code: "import Def, { a } from './dep.js';\n" },
+          { label: 'dynamic import()', code: "export function load() { return import('./dep.js'); }\n", pattern: /dynamic import/i },
+          { label: 'dynamic import() before ASI block', code: 'export function f() { import("./dep.js")\n{ return 1; } }\n', pattern: /dynamic import/i },
+          { label: 'import.meta', code: 'export const u = import.meta.url;\n' },
+          { label: 'bare specifier', code: "import { x } from 'lodash';\n" },
+          { label: 'https specifier', code: "import { x } from 'https://example.com/x.js';\n" },
+          { label: 'absolute specifier', code: "import { x } from '/abs.js';\n" },
+          { label: 'missing target', code: "import { x } from './missing.js';\n" },
+          { label: 'outside allowedRoots', code: "import { s } from '../outside/secret.js';\n" },
+        ];
+
+        for (const c of badCases) {
+          const badEntry = path.join(rootDir, 'bad_entry.js');
+          fs.writeFileSync(badEntry, c.code, 'utf8');
+          assert.throws(
+            () => buildClassicUiBundle({ entryPath: badEntry, allowedRoots: [rootDir] }),
+            c.pattern || Error,
+            `Expected failure for ${c.label}`
+          );
+        }
+
+        // Circular import
+        const cycA = path.join(rootDir, 'cycA.js');
+        const cycB = path.join(rootDir, 'cycB.js');
+        fs.writeFileSync(cycA, "import { b } from './cycB.js';\nexport const a = b + 1;\n", 'utf8');
+        fs.writeFileSync(cycB, "import { a } from './cycA.js';\nexport const b = a + 1;\n", 'utf8');
+        assert.throws(
+          () => buildClassicUiBundle({ entryPath: cycA, allowedRoots: [rootDir] }),
+          /cycA\.js.*cycB\.js|circular/i
+        );
+
+        // Invalid allowedRoots & entry outside allowedRoots
+        assert.throws(() => buildClassicUiBundle({ entryPath: path.join(rootDir, 'dep.js'), allowedRoots: [] }));
+        assert.throws(() => buildClassicUiBundle({ entryPath: path.join(rootDir, 'dep.js'), allowedRoots: [path.join(tmpRoot, 'nope')] }));
+        assert.throws(() => buildClassicUiBundle({ entryPath: path.join(outsideDir, 'secret.js'), allowedRoots: [rootDir] }));
+        assert.throws(() => buildClassicUiBundle({ entryPath: path.join(rootDir, 'nonexistent.js'), allowedRoots: [rootDir] }));
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'classicUiBundle: regression checks for destructured defaults, ASI tagged templates, and method import()',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_bundle_reg_');
+      try {
+        const modSimple = path.join(tmpRoot, 'simple.js');
+        const modNested = path.join(tmpRoot, 'nested.js');
+        const modTagged = path.join(tmpRoot, 'tagged.js');
+
+        fs.writeFileSync(
+          modSimple,
+          'export const { a = 1 } = {};\nexport const [x = [1, 2], y = { m: 3 }] = [];\n',
+          'utf8'
+        );
+
+        fs.writeFileSync(
+          modNested,
+          [
+            'const obj = { c: [9], extra: 7 };',
+            'export const { a = { k: 1 }, b = [2, 3], c: [d, e = 1], ...rest } = obj',
+            'export const [x = [1, 2], y = { m: 3 }] = []',
+            'const helper = { import(v) { return v + 1; } };',
+            'export const methodVal = helper.import(41);',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        fs.writeFileSync(
+          modTagged,
+          [
+            'function tag(s) { return s[0]; }',
+            'export const a = tag',
+            '`hello`, b = 2;',
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const cases = [
+          {
+            entry: modSimple,
+            globalName: '__REG_SIMPLE__',
+            check: (exp) => {
+              assert.equal(exp.a, 1);
+              assert.deepEqual(JSON.parse(JSON.stringify({ x: exp.x, y: exp.y })), {
+                x: [1, 2],
+                y: { m: 3 },
+              });
+            },
+          },
+          {
+            entry: modNested,
+            globalName: '__REG_NESTED__',
+            check: (exp) => {
+              assert.deepEqual(JSON.parse(JSON.stringify({
+                a: exp.a,
+                b: exp.b,
+                d: exp.d,
+                e: exp.e,
+                rest: exp.rest,
+                x: exp.x,
+                y: exp.y,
+                methodVal: exp.methodVal,
+              })), {
+                a: { k: 1 },
+                b: [2, 3],
+                d: 9,
+                e: 1,
+                rest: { extra: 7 },
+                x: [1, 2],
+                y: { m: 3 },
+                methodVal: 42,
+              });
+            },
+          },
+          {
+            entry: modTagged,
+            globalName: '__REG_TAGGED__',
+            check: (exp) => {
+              assert.equal(exp.a, 'hello');
+              assert.equal(exp.b, 2);
+            },
+          },
+        ];
+
+        for (const c of cases) {
+          const bundle = buildClassicUiBundle({
+            entryPath: c.entry,
+            allowedRoots: [tmpRoot],
+            exposeGlobal: c.globalName,
+          });
+          const ctx = vm.createContext({});
+          new vm.Script(bundle.code).runInContext(ctx);
+          c.check(ctx[c.globalName]);
+        }
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
     },
   },
 ];

@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { buildClassicUiBundle } from '../js/classicUiBundle.mjs';
+
 import {
   createEnvGuard,
   launchBrowser,
@@ -142,7 +144,7 @@ const browserCases = [
   <select id="sel-overlay" style="opacity:0;width:20px;height:20px;"><option value="x">X</option><option value="y">Y</option></select>
   <input id="chk" type="checkbox" />
   <div id="out" style="overflow-wrap:anywhere;"></div>
-  <script type="module" src="/app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>`, { contentType: 'text/html; charset=utf-8' }));
   app.page('/app.js', () => new MockResponse(`
@@ -340,6 +342,109 @@ render();
               const csp = await page.getCspViolations();
               assert.ok(csp.length >= 1, 'Expected CSP violation for inline script');
             });
+          },
+        },
+        {
+          name: 'classicUiBundle multi-file ESM graph executes cleanly under classic script guard',
+          fn: async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-bundle-'));
+            const uiDir = path.join(tmpDir, 'ui');
+            fs.mkdirSync(uiDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(uiDir, 'helper.js'),
+              'export const GREETING = "Classic bundle ready";\nexport function formatCount(n) { return `${GREETING}:${n}`; }\n',
+              'utf8'
+            );
+            const entryPath = path.join(tmpDir, 'app.js');
+            fs.writeFileSync(
+              entryPath,
+              [
+                "import { formatCount } from './ui/helper.js';",
+                'const el = document.getElementById("bundle-out");',
+                'el.textContent = formatCount(7);',
+                '',
+              ].join('\n'),
+              'utf8'
+            );
+            const bundle = buildClassicUiBundle({ entryPath, allowedRoots: [tmpDir] });
+
+            const subApp = new MockSidecarApp();
+            subApp.page('/', () => new MockResponse(`<!doctype html>
+<html><head><meta charset="utf-8"><script src="/preload.js"></script></head>
+<body><div id="bundle-out">pending</div><script src="/app.js?v=${bundle.hash}"></script></body></html>`, {
+              contentType: 'text/html; charset=utf-8',
+            }));
+            subApp.page('/app.js', () => new MockResponse(bundle.code, {
+              contentType: 'application/javascript; charset=utf-8',
+            }));
+            const subServer = await subApp.run();
+            const subPort = subServer.address().port;
+            const page = await browser.newPage();
+            try {
+              await page.goto(`http://127.0.0.1:${subPort}/?token=browser-tok`);
+              await page.waitForText('#bundle-out', 'Classic bundle ready:7');
+              await page.assertClean();
+            } finally {
+              await page.close();
+              await subApp.close();
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+          },
+        },
+        {
+          name: 'assertClean rejects <script type="module"> by default and allows with allowModuleScripts',
+          fn: async () => {
+            const subApp = new MockSidecarApp();
+            subApp.page('/', () => new MockResponse(`<!doctype html>
+<html><head><meta charset="utf-8"><script src="/preload.js"></script></head>
+<body><div id="mod-out">pending</div><script type="module" src="/app.js"></script></body></html>`, {
+              contentType: 'text/html; charset=utf-8',
+            }));
+            subApp.page('/app.js', () => new MockResponse('document.getElementById("mod-out").textContent = "module-ok";', {
+              contentType: 'application/javascript; charset=utf-8',
+            }));
+            const subServer = await subApp.run();
+            const subPort = subServer.address().port;
+            const page = await browser.newPage();
+            try {
+              await page.goto(`http://127.0.0.1:${subPort}/?token=browser-tok`);
+              await page.waitForText('#mod-out', 'module-ok');
+              await assert.rejects(() => page.assertClean(), /<script type="module">|plugin:\/\//i);
+              await page.assertClean({ allowModuleScripts: true });
+            } finally {
+              await page.close();
+              await subApp.close();
+            }
+          },
+        },
+        {
+          name: 'assertClean rejects dynamic import() CORS script fetch by default and allows with allowModuleScripts',
+          fn: async () => {
+            const subApp = new MockSidecarApp();
+            subApp.page('/', () => new MockResponse(`<!doctype html>
+<html><head><meta charset="utf-8"><script src="/preload.js"></script></head>
+<body><div id="dyn-out">pending</div><script src="/app.js"></script></body></html>`, {
+              contentType: 'text/html; charset=utf-8',
+            }));
+            subApp.page('/app.js', () => new MockResponse(
+              "import('/dep.js').then((m) => { document.getElementById('dyn-out').textContent = m.MSG; });",
+              { contentType: 'application/javascript; charset=utf-8' }
+            ));
+            subApp.page('/dep.js', () => new MockResponse('export const MSG = "dynamic-ok";', {
+              contentType: 'application/javascript; charset=utf-8',
+            }));
+            const subServer = await subApp.run();
+            const subPort = subServer.address().port;
+            const page = await browser.newPage();
+            try {
+              await page.goto(`http://127.0.0.1:${subPort}/?token=browser-tok`);
+              await page.waitForText('#dyn-out', 'dynamic-ok');
+              await assert.rejects(() => page.assertClean(), /CORS-mode|dynamic import\(\)|plugin:\/\//i);
+              await page.assertClean({ allowModuleScripts: true });
+            } finally {
+              await page.close();
+              await subApp.close();
+            }
           },
         },
       ],

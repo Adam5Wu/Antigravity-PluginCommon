@@ -254,6 +254,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\Mirror-PluginFiles.ps1'), '# mirror', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\TestRamScratch.ps1'), '# scratch', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\dataDir.mjs'), 'export const x = 1;', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\classicUiBundle.mjs'), 'export function buildClassicUiBundle() {}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ui\twoClickArm.js'), 'export class TwoClickArmController {}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\data_dir.py'), 'def f(): pass', $utf8NoBom)
@@ -284,6 +285,7 @@ try {
             Assert-Equal ($names -join '|') ($sortedNames -join '|') 'Zip entries must be ordinal-sorted'
             Assert-True ($names -contains 'shared/ps/Mirror-PluginFiles.ps1') 'shared runtime PS included'
             Assert-True ($names -contains 'shared/js/dataDir.mjs') 'shared runtime JS included'
+            Assert-True ($names -contains 'shared/js/classicUiBundle.mjs') 'shared classicUiBundle.mjs runtime JS included'
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
             Assert-True (-not ($names -contains 'TODO.md')) 'TODO.md excluded by default'
             Assert-True (-not ($names -contains 'shared/ps/TestRamScratch.ps1')) 'shared/ps/TestRamScratch.ps1 excluded by default'

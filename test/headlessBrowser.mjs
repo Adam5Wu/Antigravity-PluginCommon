@@ -422,12 +422,26 @@ class BrowserPage {
         url: params.request?.url || '',
         method: (params.request?.method || 'GET').toUpperCase(),
         requestHeaders: { ...(params.request?.headers || {}) },
+        resourceType: params.type || '',
+        secFetchMode:
+          params.request?.headers?.['Sec-Fetch-Mode'] ||
+          params.request?.headers?.['sec-fetch-mode'] ||
+          '',
         status: null,
         failed: false,
         errorText: null,
       };
       this.#requestsById.set(params.requestId, req);
       this.networkRequests.push(req);
+    });
+
+    this.#on('Network.requestWillBeSentExtraInfo', (params) => {
+      const req = this.#requestsById.get(params.requestId);
+      if (req && params.headers) {
+        Object.assign(req.requestHeaders, params.headers);
+        const mode = params.headers['Sec-Fetch-Mode'] || params.headers['sec-fetch-mode'];
+        if (mode) req.secFetchMode = String(mode);
+      }
     });
 
     this.#on('Network.responseReceived', (params) => {
@@ -1102,7 +1116,7 @@ class BrowserPage {
     this.#allowedHttpStatuses.length = 0;
   }
 
-  async assertClean({ allowStatuses = [], ignoreUrls = [], ignoreFavicon = true } = {}) {
+  async assertClean({ allowStatuses = [], ignoreUrls = [], ignoreFavicon = true, allowModuleScripts = false } = {}) {
     const effectiveIgnore = ignoreFavicon ? [/\/favicon\.ico(?:[?#)\s]|$)/, ...ignoreUrls] : ignoreUrls;
     const csp = await this.getCspViolations();
     const errors = [];
@@ -1133,6 +1147,29 @@ class BrowserPage {
       errors.push(
         `Unexpected network errors: ${badNet.map((r) => `${r.method} ${r.url} => ${r.status ?? r.errorText}`).join(' | ')}`,
       );
+    }
+    if (!allowModuleScripts) {
+      const moduleScripts = await this.evaluate(() =>
+        Array.from(document.querySelectorAll('script[type]'))
+          .filter((s) => /^module$/i.test(String(s.type || '').trim()))
+          .map((s) => s.getAttribute('src') || '<inline>'),
+      );
+      if (moduleScripts.length > 0) {
+        errors.push(
+          `ES module <script type="module"> is incompatible with Antigravity's plugin:// scheme: ${moduleScripts.join(', ')}`,
+        );
+      }
+      const corsScripts = this.networkRequests.filter(
+        (r) =>
+          !shouldIgnoreUrl(r.url, effectiveIgnore) &&
+          r.resourceType === 'Script' &&
+          String(r.secFetchMode || '').toLowerCase() === 'cors',
+      );
+      if (corsScripts.length > 0) {
+        errors.push(
+          `CORS-mode ES module / dynamic import() script fetch is incompatible with Antigravity's plugin:// scheme: ${corsScripts.map((r) => r.url).join(' | ')}`,
+        );
+      }
     }
     if (errors.length > 0) {
       throw new Error(errors.join('\n'));
