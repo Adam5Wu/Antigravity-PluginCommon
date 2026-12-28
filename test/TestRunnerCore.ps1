@@ -234,6 +234,542 @@ function Invoke-AgyCapturedProcess {
     }
 }
 
+function Register-AgyWorkerProcessIOType {
+    if (-not ('AgyWorkerProcessIO' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Text;
+
+public sealed class AgyWorkerProcessIO
+{
+    private readonly Process _proc;
+    private readonly object _outLock = new object();
+    private readonly object _errLock = new object();
+    private readonly StringBuilder _outBuf = new StringBuilder();
+    private readonly StringBuilder _errBuf = new StringBuilder();
+    private volatile string _activeJobId = null;
+    private volatile bool _outDone = false;
+    private volatile bool _errDone = false;
+    private volatile bool _sawOutEnd = false;
+    private volatile bool _sawErrEnd = false;
+    private volatile int _exitCode = 0;
+
+    public AgyWorkerProcessIO(Process proc)
+    {
+        _proc = proc;
+        _proc.OutputDataReceived += OnOutputData;
+        _proc.ErrorDataReceived += OnErrorData;
+    }
+
+    public void StartReading()
+    {
+        _proc.BeginOutputReadLine();
+        _proc.BeginErrorReadLine();
+    }
+
+    public void BeginJob(string jobId)
+    {
+        lock (_outLock)
+        {
+            _outBuf.Length = 0;
+            _outDone = false;
+            _sawOutEnd = false;
+            _exitCode = 0;
+        }
+        lock (_errLock)
+        {
+            _errBuf.Length = 0;
+            _errDone = false;
+            _sawErrEnd = false;
+        }
+        _activeJobId = jobId;
+    }
+
+    public bool IsJobDone
+    {
+        get { return _outDone && _errDone; }
+    }
+
+    public bool SawEndMarkers
+    {
+        get { return _sawOutEnd && _sawErrEnd; }
+    }
+
+    public int JobExitCode
+    {
+        get { return _exitCode; }
+    }
+
+    public string TakeStdout()
+    {
+        lock (_outLock)
+        {
+            string s = _outBuf.ToString();
+            _outBuf.Length = 0;
+            return s;
+        }
+    }
+
+    public string TakeStderr()
+    {
+        lock (_errLock)
+        {
+            string s = _errBuf.ToString();
+            _errBuf.Length = 0;
+            return s;
+        }
+    }
+
+    private void OnOutputData(object sender, DataReceivedEventArgs e)
+    {
+        if (e.Data == null)
+        {
+            _outDone = true;
+            return;
+        }
+        string jobId = _activeJobId;
+        if (jobId == null)
+        {
+            return;
+        }
+        string marker = "__AGY_JOB_END__" + jobId + ":";
+        int idx = e.Data.LastIndexOf(marker, StringComparison.Ordinal);
+        if (idx >= 0)
+        {
+            string codeText = e.Data.Substring(idx + marker.Length);
+            int parsed;
+            if (int.TryParse(codeText, out parsed))
+            {
+                lock (_outLock)
+                {
+                    if (idx > 0)
+                    {
+                        _outBuf.Append(e.Data, 0, idx);
+                    }
+                    _exitCode = parsed;
+                    _sawOutEnd = true;
+                    _outDone = true;
+                }
+                return;
+            }
+        }
+        lock (_outLock)
+        {
+            _outBuf.AppendLine(e.Data);
+        }
+    }
+
+    private void OnErrorData(object sender, DataReceivedEventArgs e)
+    {
+        if (e.Data == null)
+        {
+            _errDone = true;
+            return;
+        }
+        string jobId = _activeJobId;
+        if (jobId == null)
+        {
+            return;
+        }
+        string marker = "__AGY_JOB_END__" + jobId;
+        if (e.Data.EndsWith(marker, StringComparison.Ordinal))
+        {
+            int idx = e.Data.Length - marker.Length;
+            lock (_errLock)
+            {
+                if (idx > 0)
+                {
+                    _errBuf.Append(e.Data, 0, idx);
+                }
+                _sawErrEnd = true;
+                _errDone = true;
+            }
+            return;
+        }
+        lock (_errLock)
+        {
+            _errBuf.AppendLine(e.Data);
+        }
+    }
+}
+'@
+    }
+}
+
+function Get-AgyWorkerPSHostAssemblyPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$CacheDir
+    )
+
+    $hostLines = @(
+        'using System;',
+        'using System.Collections.Generic;',
+        'using System.Globalization;',
+        'using System.Management.Automation;',
+        'using System.Management.Automation.Host;',
+        'using System.Security;',
+        '',
+        'public sealed class AgyWorkerPSHostRawUI : PSHostRawUserInterface {',
+        '    private ConsoleColor _fg = ConsoleColor.Gray;',
+        '    private ConsoleColor _bg = ConsoleColor.Black;',
+        '    private Size _buf = new Size(160, 3000);',
+        '    private Size _win = new Size(160, 50);',
+        '    private Coordinates _cur = new Coordinates(0, 0);',
+        '    private Coordinates _wp = new Coordinates(0, 0);',
+        '    public override ConsoleColor BackgroundColor { get { return _bg; } set { _bg = value; } }',
+        '    public override ConsoleColor ForegroundColor { get { return _fg; } set { _fg = value; } }',
+        '    public override Coordinates CursorPosition { get { return _cur; } set { _cur = value; } }',
+        '    public override Coordinates WindowPosition { get { return _wp; } set { _wp = value; } }',
+        '    public override int CursorSize { get { return 25; } set {} }',
+        '    public override bool KeyAvailable { get { return false; } }',
+        '    public override Size BufferSize { get { return _buf; } set { _buf = value; } }',
+        '    public override Size WindowSize { get { return _win; } set { _win = value; } }',
+        '    public override Size MaxPhysicalWindowSize { get { return new Size(240, 120); } }',
+        '    public override Size MaxWindowSize { get { return new Size(240, 120); } }',
+        '    public override string WindowTitle { get { return "AgyWorker"; } set {} }',
+        '    public override void FlushInputBuffer() {}',
+        '    public override BufferCell[,] GetBufferContents(Rectangle rectangle) { return new BufferCell[0, 0]; }',
+        '    public override KeyInfo ReadKey(ReadKeyOptions options) { throw new NotSupportedException(); }',
+        '    public override void ScrollBufferContents(Rectangle source, Coordinates destination, Rectangle clip, BufferCell fill) {}',
+        '    public override void SetBufferContents(Coordinates origin, BufferCell[,] contents) {}',
+        '    public override void SetBufferContents(Rectangle rectangle, BufferCell fill) {}',
+        '}',
+        '',
+        'public sealed class AgyWorkerPSHostUI : PSHostUserInterface {',
+        '    private readonly AgyWorkerPSHostRawUI _raw = new AgyWorkerPSHostRawUI();',
+        '    public override PSHostRawUserInterface RawUI { get { return _raw; } }',
+        '    public override Dictionary<string, PSObject> Prompt(string caption, string message, System.Collections.ObjectModel.Collection<FieldDescription> descriptions) { throw new NotSupportedException(); }',
+        '    public override int PromptForChoice(string caption, string message, System.Collections.ObjectModel.Collection<ChoiceDescription> choices, int defaultChoice) { return defaultChoice; }',
+        '    public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) { throw new NotSupportedException(); }',
+        '    public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options) { throw new NotSupportedException(); }',
+        '    public override string ReadLine() { return string.Empty; }',
+        '    public override SecureString ReadLineAsSecureString() { throw new NotSupportedException(); }',
+        '    public override void Write(string value) { Console.Out.Write(value); }',
+        '    public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { Console.Out.Write(value); }',
+        '    public override void WriteLine() { Console.Out.WriteLine(); }',
+        '    public override void WriteLine(string value) { Console.Out.WriteLine(value); }',
+        '    public override void WriteLine(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { Console.Out.WriteLine(value); }',
+        '    public override void WriteErrorLine(string value) { Console.Error.WriteLine(value); }',
+        '    public override void WriteDebugLine(string message) { Console.Out.WriteLine("DEBUG: " + message); }',
+        '    public override void WriteProgress(long sourceId, ProgressRecord record) {}',
+        '    public override void WriteVerboseLine(string message) { Console.Out.WriteLine("VERBOSE: " + message); }',
+        '    public override void WriteWarningLine(string message) { Console.Out.WriteLine("WARNING: " + message); }',
+        '}',
+        '',
+        'public sealed class AgyWorkerPSHost : PSHost {',
+        '    private readonly Guid _id = Guid.NewGuid();',
+        '    private readonly AgyWorkerPSHostUI _ui = new AgyWorkerPSHostUI();',
+        '    public bool ShouldExit { get; private set; }',
+        '    public int ExitCode { get; private set; }',
+        '    public void ResetExit() { ShouldExit = false; ExitCode = 0; }',
+        '    public override CultureInfo CurrentCulture { get { return CultureInfo.CurrentCulture; } }',
+        '    public override CultureInfo CurrentUICulture { get { return CultureInfo.CurrentUICulture; } }',
+        '    public override Guid InstanceId { get { return _id; } }',
+        '    public override string Name { get { return "AgyWorkerHost"; } }',
+        '    public override PSHostUserInterface UI { get { return _ui; } }',
+        '    public override Version Version { get { return new Version(1, 0); } }',
+        '    public override void EnterNestedPrompt() {}',
+        '    public override void ExitNestedPrompt() {}',
+        '    public override void NotifyBeginApplication() {}',
+        '    public override void NotifyEndApplication() {}',
+        '    public override void SetShouldExit(int exitCode) { ShouldExit = true; ExitCode = exitCode; }',
+        '}'
+    ) -join "`n"
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash((New-Object System.Text.UTF8Encoding($false)).GetBytes($hostLines))
+        $hash8 = ([BitConverter]::ToString($hashBytes)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+
+    $dllPath = Join-Path $CacheDir ("AgyWorkerPSHost_{0}.dll" -f $hash8)
+    if ([System.IO.File]::Exists($dllPath)) {
+        return $dllPath
+    }
+
+    $tmpDll = Join-Path $CacheDir ("AgyWorkerPSHost_{0}_{1}.tmp.dll" -f $hash8, [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        Add-Type -TypeDefinition $hostLines -ReferencedAssemblies @([System.Management.Automation.PSObject].Assembly.Location) -OutputAssembly $tmpDll
+        try {
+            if (-not [System.IO.File]::Exists($dllPath)) {
+                [System.IO.File]::Move($tmpDll, $dllPath)
+            }
+        }
+        catch {
+            if (-not [System.IO.File]::Exists($dllPath)) {
+                throw
+            }
+        }
+    }
+    finally {
+        if ([System.IO.File]::Exists($tmpDll)) {
+            try { [System.IO.File]::Delete($tmpDll) } catch {}
+        }
+    }
+    return $dllPath
+}
+
+function New-AgyPs1WorkerScript {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$HostAssemblyPath
+    )
+
+    $escapedHostDll = $HostAssemblyPath.Replace("'", "''")
+    $scriptText = (@'
+$ErrorActionPreference = 'Continue'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$stdinReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8NoBom)
+[Console]::OutputEncoding = $utf8NoBom
+$OutputEncoding = $utf8NoBom
+
+if (-not ('AgyWorkerPSHost' -as [type])) {
+    Add-Type -Path '__HOST_DLL_PATH__'
+}
+
+$workerHost = New-Object AgyWorkerPSHost
+'@).Replace('__HOST_DLL_PATH__', $escapedHostDll) + "`n" + @'
+$commonSwitches = @('Verbose', 'Debug', 'WhatIf', 'Confirm')
+$commonValueParams = @('ErrorAction', 'WarningAction', 'InformationAction', 'OutVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutBuffer', 'PipelineVariable')
+
+while ($true) {
+    $line = $stdinReader.ReadLine()
+    if ($null -eq $line) { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+    $req = $line | ConvertFrom-Json
+    if ([string]$req.cmd -eq 'shutdown') { break }
+
+    $jobId = [string]$req.jobId
+    $suitePath = [string]$req.suitePath
+    $workDir = [string]$req.workingDirectory
+    $argList = if ($null -ne $req.arguments) { @($req.arguments) } else { @() }
+    $envSpec = $req.environment
+
+    $savedCwd = [System.Environment]::CurrentDirectory
+    $savedEnv = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $envEnum = [System.Environment]::GetEnvironmentVariables('Process').GetEnumerator()
+    while ($envEnum.MoveNext()) {
+        $ek = [string]$envEnum.Key
+        if (-not [string]::IsNullOrEmpty($ek)) {
+            $savedEnv[$ek] = [string]$envEnum.Value
+        }
+    }
+
+    $jobExitCode = 0
+    $rs = $null
+    $ps = $null
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($workDir) -and [System.IO.Directory]::Exists($workDir)) {
+            [System.Environment]::CurrentDirectory = $workDir
+        }
+        if ($null -ne $envSpec) {
+            foreach ($ep in $envSpec.PSObject.Properties) {
+                $ev = if ($null -eq $ep.Value) { $null } else { [string]$ep.Value }
+                [System.Environment]::SetEnvironmentVariable($ep.Name, $ev, 'Process')
+            }
+        }
+
+        $workerHost.ResetExit()
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($workerHost)
+        $rs.Open()
+
+        $extCmd = $rs.SessionStateProxy.InvokeCommand.GetCommand($suitePath, [System.Management.Automation.CommandTypes]::ExternalScript)
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddCommand($extCmd)
+
+        $cmdParams = $extCmd.Parameters
+        for ($ai = 0; $ai -lt $argList.Count; $ai++) {
+            $argStr = [string]$argList[$ai]
+            if ($argStr -match '^-([A-Za-z_][A-Za-z0-9_]*):(.*)$') {
+                $pName = $Matches[1]
+                $pRawVal = $Matches[2]
+                if (($cmdParams.ContainsKey($pName) -and $cmdParams[$pName].SwitchParameter) -or ($pName -in $commonSwitches)) {
+                    $bVal = ($pRawVal -imatch '^(?:\$?true|1|yes)$')
+                    [void]$ps.AddParameter($pName, $bVal)
+                }
+                else {
+                    [void]$ps.AddParameter($pName, $pRawVal)
+                }
+            }
+            elseif ($argStr -match '^-([A-Za-z_][A-Za-z0-9_]*)$') {
+                $pName = $Matches[1]
+                if ($cmdParams.ContainsKey($pName)) {
+                    if ($cmdParams[$pName].SwitchParameter) {
+                        [void]$ps.AddParameter($pName, $true)
+                    }
+                    elseif (($ai + 1) -lt $argList.Count) {
+                        $ai++
+                        [void]$ps.AddParameter($pName, $argList[$ai])
+                    }
+                    else {
+                        [void]$ps.AddParameter($pName, $true)
+                    }
+                }
+                elseif ($pName -in $commonSwitches) {
+                    [void]$ps.AddParameter($pName, $true)
+                }
+                elseif (($pName -in $commonValueParams) -and (($ai + 1) -lt $argList.Count)) {
+                    $ai++
+                    [void]$ps.AddParameter($pName, $argList[$ai])
+                }
+                else {
+                    [void]$ps.AddArgument($argStr)
+                }
+            }
+            else {
+                [void]$ps.AddArgument($argStr)
+            }
+        }
+
+        [void]$ps.AddCommand('Out-Default')
+        $null = $ps.Invoke()
+        if ($workerHost.ShouldExit) {
+            $jobExitCode = [int]$workerHost.ExitCode
+        }
+    }
+    catch {
+        [Console]::Error.WriteLine($_.ToString())
+        if ($workerHost.ShouldExit -and [int]$workerHost.ExitCode -ne 0) {
+            $jobExitCode = [int]$workerHost.ExitCode
+        }
+        else {
+            $jobExitCode = 1
+        }
+    }
+    finally {
+        if ($null -ne $ps) { try { $ps.Dispose() } catch {} }
+        if ($null -ne $rs) { try { $rs.Close(); $rs.Dispose() } catch {} }
+
+        try { [System.Environment]::CurrentDirectory = $savedCwd } catch {}
+        $curKeys = New-Object System.Collections.Generic.List[string]
+        $curEnum = [System.Environment]::GetEnvironmentVariables('Process').GetEnumerator()
+        while ($curEnum.MoveNext()) {
+            $ck = [string]$curEnum.Key
+            if (-not [string]::IsNullOrEmpty($ck)) {
+                $curKeys.Add($ck)
+            }
+        }
+        foreach ($ck in $curKeys) {
+            if (-not $savedEnv.ContainsKey($ck)) {
+                [System.Environment]::SetEnvironmentVariable($ck, $null, 'Process')
+            }
+        }
+        foreach ($sk in $savedEnv.Keys) {
+            [System.Environment]::SetEnvironmentVariable($sk, $savedEnv[$sk], 'Process')
+        }
+
+        [Console]::Error.Flush()
+        [Console]::Error.WriteLine("__AGY_JOB_END__$jobId")
+        [Console]::Error.Flush()
+        [Console]::Out.Flush()
+        [Console]::Out.WriteLine("__AGY_JOB_END__${jobId}:$jobExitCode")
+        [Console]::Out.Flush()
+    }
+}
+'@
+    [System.IO.File]::WriteAllText($Path, $scriptText, (New-Object System.Text.UTF8Encoding($true)))
+}
+
+function Start-AgyPersistentPs1Worker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkerScriptPath,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+        [Parameter(Mandatory = $false)][int]$SlotId = 0,
+        [Parameter(Mandatory = $false)][AllowEmptyString()][string]$ModuleCachePath = ''
+    )
+
+    Register-AgyWorkerProcessIOType
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    $workerEnv = @{}
+    if (-not [string]::IsNullOrWhiteSpace($ModuleCachePath)) {
+        $workerEnv['PSModuleAnalysisCachePath'] = $ModuleCachePath
+    }
+    $psi = New-AgyProcessStartInfo `
+        -FilePath $psExe `
+        -Arguments @('-NoProfile', '-InputFormat', 'None', '-ExecutionPolicy', 'Bypass', '-File', $WorkerScriptPath) `
+        -WorkingDirectory $WorkingDirectory `
+        -Environment $workerEnv `
+        -RedirectStandardInput
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) {
+        try { $proc.Dispose() } catch {}
+        throw "Failed starting persistent PowerShell worker for slot $SlotId."
+    }
+
+    $io = New-Object AgyWorkerProcessIO($proc)
+    $io.StartReading()
+    return [pscustomobject]@{
+        SlotId  = $SlotId
+        Process = $proc
+        IO      = $io
+    }
+}
+
+function Stop-AgyPersistentPs1Pool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Workers
+    )
+
+    if ($Workers.Count -eq 0) {
+        return
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $shutdownBytes = $utf8NoBom.GetBytes("{`"cmd`":`"shutdown`"}`n")
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($k in @($Workers.Keys)) {
+        $w = $Workers[$k]
+        if ($null -ne $w) { $list.Add($w) }
+    }
+    $Workers.Clear()
+
+    foreach ($w in $list) {
+        try {
+            if ($null -ne $w.Process -and (-not $w.Process.HasExited)) {
+                $w.Process.StandardInput.BaseStream.Write($shutdownBytes, 0, $shutdownBytes.Length)
+                $w.Process.StandardInput.BaseStream.Flush()
+                $w.Process.StandardInput.Close()
+            }
+        }
+        catch {}
+    }
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 2000) {
+        $allExited = $true
+        foreach ($w in $list) {
+            try {
+                if ($null -ne $w.Process -and (-not $w.Process.HasExited)) {
+                    $allExited = $false
+                    break
+                }
+            }
+            catch {}
+        }
+        if ($allExited) { break }
+        Start-Sleep -Milliseconds 25
+    }
+
+    foreach ($w in $list) {
+        if ($null -ne $w.Process) {
+            Stop-ProcessTreeForce -Process $w.Process
+            try { $w.Process.Dispose() } catch {}
+        }
+    }
+}
+
 function Resolve-SelectedTestSuites {
     [CmdletBinding()]
     param(
@@ -378,10 +914,11 @@ function Resolve-DefaultSuiteLaunchSpec {
 
     if ($kind -eq 'ps1') {
         $psExe = Join-Path $PSHOME 'powershell.exe'
-        $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $suitePath) + $suiteArgs
+        $ps1Args = @($suiteArgs)
         if ([bool](Get-RunnerPropValue $Suite 'ForwardCiOnly' $false) -and $CiOnly) {
-            $psArgs += '-CiOnly'
+            $ps1Args += '-CiOnly'
         }
+        $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $suitePath) + $ps1Args
         return [pscustomobject]@{
             FilePath         = $psExe
             Arguments        = $psArgs
@@ -390,6 +927,9 @@ function Resolve-DefaultSuiteLaunchSpec {
             Environment      = $extraEnv
             TimeoutMs        = $timeoutMs
             SkipReason       = ''
+            IsPs1File        = $true
+            SuitePath        = $suitePath
+            Ps1Arguments     = $ps1Args
         }
     }
 
@@ -532,6 +1072,177 @@ function Get-SuiteOutcomeStatus {
     return 'PASS'
 }
 
+function Test-AgyKnownSmtCpuName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]$CpuName = ''
+    )
+
+    if ([string]::IsNullOrWhiteSpace($CpuName)) {
+        return $false
+    }
+    if ($CpuName -match '(?i)\b(?:Celeron|Pentium|Atom|Core\s*(?:\(TM\))?\s*2|N\d+)\b') {
+        return $false
+    }
+    if ($CpuName -match '(?i)\b(?:i[35]-[89]\d{3}(?![UY])|i7-97\d{2})') {
+        return $false
+    }
+    return ($CpuName -match '(?i)(?:\b(?:Xeon|EPYC|Ryzen|Threadripper)\b|Core(?:\(TM\))?\s*i[3579]\b)')
+}
+
+function Resolve-AgyTestMaxWorkers {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory = $false)][int]$MaxWorkers = 0,
+        [Parameter(Mandatory = $false)][switch]$IsCi,
+        [Parameter(Mandatory = $false)][AllowNull()][object[]]$Processors = $null,
+        [Parameter(Mandatory = $false)][AllowNull()][Nullable[bool]]$HypervisorPresent = $null,
+        [Parameter(Mandatory = $false)][int]$LogicalProcessorFallback = 0,
+        [Parameter(Mandatory = $false)][AllowNull()][AllowEmptyString()][string]$EnvMaxWorkers = $null,
+        [Parameter(Mandatory = $false)][AllowNull()][AllowEmptyString()][string]$EnvCpuSmt = $null
+    )
+
+    if ($MaxWorkers -gt 0) {
+        return $MaxWorkers
+    }
+
+    $rawEnvMax = if ($PSBoundParameters.ContainsKey('EnvMaxWorkers')) {
+        $EnvMaxWorkers
+    }
+    else {
+        [System.Environment]::GetEnvironmentVariable('AGY_TEST_MAX_WORKERS', 'Process')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rawEnvMax)) {
+        $parsedMax = 0
+        if ([int]::TryParse($rawEnvMax.Trim(), [ref]$parsedMax) -and $parsedMax -gt 0) {
+            return $parsedMax
+        }
+    }
+
+    $effIsCi = if ($PSBoundParameters.ContainsKey('IsCi')) {
+        [bool]$IsCi
+    }
+    else {
+        ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true')
+    }
+    $reserve = if ($effIsCi) { 0 } else { 1 }
+
+    $hasInjectedProcessors = $PSBoundParameters.ContainsKey('Processors')
+    $effProcessors = if ($hasInjectedProcessors) {
+        @($Processors)
+    }
+    else {
+        try {
+            @(Get-CimInstance -ClassName 'Win32_Processor' -ErrorAction Stop)
+        }
+        catch {
+            @()
+        }
+    }
+
+    $effHypervisor = if ($PSBoundParameters.ContainsKey('HypervisorPresent') -and $null -ne $HypervisorPresent) {
+        [bool]$HypervisorPresent
+    }
+    elseif ($hasInjectedProcessors) {
+        $false
+    }
+    else {
+        try {
+            $cs = Get-CimInstance -ClassName 'Win32_ComputerSystem' -ErrorAction Stop | Select-Object -First 1
+            if ($null -ne $cs -and $null -ne $cs.HypervisorPresent) { [bool]$cs.HypervisorPresent } else { $false }
+        }
+        catch {
+            $false
+        }
+    }
+
+    $physicalCores = 0
+    $logicalProcessors = 0
+    $cpuNames = New-Object System.Collections.Generic.List[string]
+    foreach ($proc in @($effProcessors)) {
+        if ($null -eq $proc) { continue }
+        $nc = Get-RunnerPropValue $proc 'NumberOfCores' $null
+        $nl = Get-RunnerPropValue $proc 'NumberOfLogicalProcessors' $null
+        $pn = Get-RunnerPropValue $proc 'Name' $null
+        if ($null -ne $nc) {
+            $ncInt = 0
+            if ([int]::TryParse([string]$nc, [ref]$ncInt) -and $ncInt -gt 0) {
+                $physicalCores += $ncInt
+            }
+        }
+        if ($null -ne $nl) {
+            $nlInt = 0
+            if ([int]::TryParse([string]$nl, [ref]$nlInt) -and $nlInt -gt 0) {
+                $logicalProcessors += $nlInt
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$pn)) {
+            $cpuNames.Add([string]$pn)
+        }
+    }
+
+    if ($logicalProcessors -le 0) {
+        $logicalProcessors = if ($LogicalProcessorFallback -gt 0) {
+            $LogicalProcessorFallback
+        }
+        else {
+            [Math]::Max(1, [Environment]::ProcessorCount)
+        }
+    }
+
+    $effectiveCores = $logicalProcessors
+    if ($physicalCores -gt 0 -and $logicalProcessors -gt $physicalCores) {
+        $effectiveCores = [Math]::Floor($physicalCores + 0.5 * ($logicalProcessors - $physicalCores))
+    }
+    else {
+        $rawCpuSmt = if ($PSBoundParameters.ContainsKey('EnvCpuSmt')) {
+            $EnvCpuSmt
+        }
+        else {
+            [System.Environment]::GetEnvironmentVariable('AGY_CPU_SMT', 'Process')
+        }
+        $smtHint = $null
+        if (-not [string]::IsNullOrWhiteSpace($rawCpuSmt)) {
+            switch ($rawCpuSmt.Trim().ToLowerInvariant()) {
+                { $_ -in @('1', 'true', 'yes') } { $smtHint = $true; break }
+                { $_ -in @('0', 'false', 'no') } { $smtHint = $false; break }
+            }
+        }
+
+        if ($null -ne $smtHint) {
+            $effectiveCores = if ($smtHint) {
+                [Math]::Floor(($logicalProcessors / 2.0) * 1.5)
+            }
+            else {
+                $logicalProcessors
+            }
+        }
+        elseif ($effHypervisor) {
+            $knownSmt = $false
+            foreach ($n in $cpuNames) {
+                if (Test-AgyKnownSmtCpuName -CpuName $n) {
+                    $knownSmt = $true
+                    break
+                }
+            }
+            $effectiveCores = if ($knownSmt) {
+                [Math]::Floor(($logicalProcessors / 2.0) * 1.5)
+            }
+            else {
+                $logicalProcessors
+            }
+        }
+        else {
+            $effectiveCores = $logicalProcessors
+        }
+    }
+
+    return [int][Math]::Max(1, [int]$effectiveCores - $reserve)
+}
+
 function Invoke-AgyTestSuiteMatrix {
     [CmdletBinding(PositionalBinding = $false)]
     param(
@@ -581,6 +1292,8 @@ function Invoke-AgyTestSuiteMatrix {
     $orderCfg = $null
     $results = New-Object System.Collections.Generic.List[object]
     $runningWorkers = New-Object System.Collections.Generic.List[object]
+    $persistentWorkers = @{}
+    $workerScriptPath = ''
     $slotCacheDirs = New-Object System.Collections.Generic.List[string]
     $parallelWorkersUsed = 1
     $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -664,8 +1377,7 @@ function Invoke-AgyTestSuiteMatrix {
             }
         }
 
-        $defaultMaxWorkers = if ($env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true') { 3 } else { 4 }
-        $effMaxWorkers = if ($MaxWorkers -gt 0) { $MaxWorkers } else { [Math]::Min([Math]::Max(1, [Environment]::ProcessorCount), $defaultMaxWorkers) }
+        $effMaxWorkers = Resolve-AgyTestMaxWorkers -MaxWorkers $MaxWorkers
         if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
         if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
             $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))
@@ -823,37 +1535,115 @@ function Invoke-AgyTestSuiteMatrix {
                         }
                     }
 
-                    $psi = New-AgyProcessStartInfo `
-                        -FilePath ([string]$spec.FilePath) `
-                        -Arguments ([string[]]@(Get-RunnerPropValue $spec 'Arguments' @())) `
-                        -RawArguments ([string](Get-RunnerPropValue $spec 'RawArguments' '')) `
-                        -WorkingDirectory ([string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)) `
-                        -Environment $procEnv
+                    $isPersistentPs1 = $useParallel -and
+                        ($null -eq $ResolveSuiteCommand) -and
+                        ([bool](Get-RunnerPropValue $spec 'IsPs1File' $false)) -and
+                        (-not [bool](Get-RunnerPropValue $suite 'IsolatedProcess' $false))
 
-                    $proc = New-Object System.Diagnostics.Process
-                    $proc.StartInfo = $psi
-                    $started = $false
-                    try {
-                        $started = $proc.Start()
-                        if (-not $started) { throw "Failed starting worker process for '$(Get-RunnerPropValue $suite 'Name' '')'." }
-                    }
-                    catch {
-                        try { $proc.Dispose() } catch {}
-                        foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
-                        $availableSlots.Add($slotId)
-                        throw
-                    }
+                    if ($isPersistentPs1) {
+                        if ([string]::IsNullOrWhiteSpace($workerScriptPath)) {
+                            $hostDllPath = Get-AgyWorkerPSHostAssemblyPath -CacheDir $tempRoot
+                            $workerScriptPath = Join-Path $tempRoot ("agy_ps_worker_{0}.ps1" -f $runId)
+                            New-AgyPs1WorkerScript -Path $workerScriptPath -HostAssemblyPath $hostDllPath
+                        }
+                        $worker = if ($persistentWorkers.ContainsKey($slotId)) { $persistentWorkers[$slotId] } else { $null }
+                        if ($null -eq $worker -or $worker.Process.HasExited) {
+                            if ($null -ne $worker) {
+                                try { $worker.Process.Dispose() } catch {}
+                                $persistentWorkers.Remove($slotId)
+                            }
+                            $modCacheForSlot = if ($slotId -lt $slotCacheDirs.Count) { $slotCacheDirs[$slotId] } else { '' }
+                            try {
+                                $worker = Start-AgyPersistentPs1Worker `
+                                    -WorkerScriptPath $workerScriptPath `
+                                    -WorkingDirectory $RepoRoot `
+                                    -SlotId $slotId `
+                                    -ModuleCachePath $modCacheForSlot
+                                $persistentWorkers[$slotId] = $worker
+                            }
+                            catch {
+                                foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
+                                $availableSlots.Add($slotId)
+                                throw
+                            }
+                        }
 
-                    $runningWorkers.Add([pscustomobject]@{
-                        Suite        = $suite
-                        Process      = $proc
-                        OutTask      = $proc.StandardOutput.ReadToEndAsync()
-                        ErrTask      = $proc.StandardError.ReadToEndAsync()
-                        SlotId       = $slotId
-                        LeasedDrives = $leasedDrives
-                        TimeoutMs    = [int](Get-RunnerPropValue $spec 'TimeoutMs' 240000)
-                        Stopwatch    = [System.Diagnostics.Stopwatch]::StartNew()
-                    })
+                        $jobId = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+                        $jobPayload = ([ordered]@{
+                            cmd              = 'run'
+                            jobId            = $jobId
+                            suitePath        = [string]$spec.SuitePath
+                            workingDirectory = [string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)
+                            arguments        = @([string[]]@(Get-RunnerPropValue $spec 'Ps1Arguments' @()))
+                            environment      = $procEnv
+                        }) | ConvertTo-Json -Depth 4 -Compress
+
+                        $jobSw = [System.Diagnostics.Stopwatch]::StartNew()
+                        try {
+                            $worker.IO.BeginJob($jobId)
+                            $jobBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($jobPayload + "`n")
+                            $worker.Process.StandardInput.BaseStream.Write($jobBytes, 0, $jobBytes.Length)
+                            $worker.Process.StandardInput.BaseStream.Flush()
+                        }
+                        catch {
+                            Stop-ProcessTreeForce -Process $worker.Process
+                            try { $worker.Process.Dispose() } catch {}
+                            $persistentWorkers.Remove($slotId)
+                            foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
+                            $availableSlots.Add($slotId)
+                            $availableSlots.Sort()
+                            $row = & $recordCompletion $suite 1 $jobSw.Elapsed.TotalSeconds '' "Persistent worker dispatch failed: $($_.Exception.Message)" ''
+                            if ($FailFast -and $row.Status -eq 'FAIL') {
+                                $stopScheduling = $true
+                            }
+                            continue
+                        }
+
+                        $runningWorkers.Add([pscustomobject]@{
+                            IsPersistent = $true
+                            Suite        = $suite
+                            Worker       = $worker
+                            JobId        = $jobId
+                            SlotId       = $slotId
+                            LeasedDrives = $leasedDrives
+                            TimeoutMs    = [int](Get-RunnerPropValue $spec 'TimeoutMs' 240000)
+                            Stopwatch    = $jobSw
+                        })
+                    }
+                    else {
+                        $psi = New-AgyProcessStartInfo `
+                            -FilePath ([string]$spec.FilePath) `
+                            -Arguments ([string[]]@(Get-RunnerPropValue $spec 'Arguments' @())) `
+                            -RawArguments ([string](Get-RunnerPropValue $spec 'RawArguments' '')) `
+                            -WorkingDirectory ([string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)) `
+                            -Environment $procEnv
+
+                        $proc = New-Object System.Diagnostics.Process
+                        $proc.StartInfo = $psi
+                        $started = $false
+                        try {
+                            $started = $proc.Start()
+                            if (-not $started) { throw "Failed starting worker process for '$(Get-RunnerPropValue $suite 'Name' '')'." }
+                        }
+                        catch {
+                            try { $proc.Dispose() } catch {}
+                            foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
+                            $availableSlots.Add($slotId)
+                            throw
+                        }
+
+                        $runningWorkers.Add([pscustomobject]@{
+                            IsPersistent = $false
+                            Suite        = $suite
+                            Process      = $proc
+                            OutTask      = $proc.StandardOutput.ReadToEndAsync()
+                            ErrTask      = $proc.StandardError.ReadToEndAsync()
+                            SlotId       = $slotId
+                            LeasedDrives = $leasedDrives
+                            TimeoutMs    = [int](Get-RunnerPropValue $spec 'TimeoutMs' 240000)
+                            Stopwatch    = [System.Diagnostics.Stopwatch]::StartNew()
+                        })
+                    }
                 }
 
                 if ($runningWorkers.Count -gt 0) {
@@ -861,7 +1651,60 @@ function Invoke-AgyTestSuiteMatrix {
                     for ($i = $runningWorkers.Count - 1; $i -ge 0; $i--) {
                         $w = $runningWorkers[$i]
                         $timedOut = ($w.TimeoutMs -gt 0) -and ($w.Stopwatch.ElapsedMilliseconds -gt $w.TimeoutMs)
-                        if ($w.Process.HasExited -or $timedOut) {
+                        if ($w.IsPersistent) {
+                            $crashed = $w.Worker.Process.HasExited
+                            $jobDone = $w.Worker.IO.IsJobDone
+                            if ($jobDone -or $timedOut -or $crashed) {
+                                $w.Stopwatch.Stop()
+                                $sawMarkers = $w.Worker.IO.SawEndMarkers
+                                if ($timedOut) {
+                                    Stop-ProcessTreeForce -Process $w.Worker.Process
+                                    $exitCode = 124
+                                    $stdoutText = $w.Worker.IO.TakeStdout()
+                                    $stderrText = $w.Worker.IO.TakeStderr()
+                                    $stderrText = "$stderrText`nTimed out after $($w.TimeoutMs) ms"
+                                    try { $w.Worker.Process.Dispose() } catch {}
+                                    $persistentWorkers.Remove($w.SlotId)
+                                }
+                                elseif (-not $sawMarkers) {
+                                    $procExit = 1
+                                    try {
+                                        [void]$w.Worker.Process.WaitForExit(500)
+                                        if ($w.Worker.Process.HasExited -and [int]$w.Worker.Process.ExitCode -ne 0) {
+                                            $procExit = [int]$w.Worker.Process.ExitCode
+                                        }
+                                    }
+                                    catch {}
+                                    Stop-ProcessTreeForce -Process $w.Worker.Process
+                                    $stdoutText = $w.Worker.IO.TakeStdout()
+                                    $stderrText = $w.Worker.IO.TakeStderr()
+                                    $stderrText = "$stderrText`nPersistent worker exited unexpectedly without job-end markers (exit $procExit)"
+                                    $exitCode = $procExit
+                                    try { $w.Worker.Process.Dispose() } catch {}
+                                    $persistentWorkers.Remove($w.SlotId)
+                                }
+                                else {
+                                    $exitCode = [int]$w.Worker.IO.JobExitCode
+                                    $stdoutText = $w.Worker.IO.TakeStdout()
+                                    $stderrText = $w.Worker.IO.TakeStderr()
+                                    if ($crashed) {
+                                        try { $w.Worker.Process.Dispose() } catch {}
+                                        $persistentWorkers.Remove($w.SlotId)
+                                    }
+                                }
+                                $runningWorkers.RemoveAt($i)
+                                foreach ($ld in $w.LeasedDrives) { $freeDrives.Add($ld) }
+                                $availableSlots.Add($w.SlotId)
+                                $availableSlots.Sort()
+
+                                $row = & $recordCompletion $w.Suite $exitCode $w.Stopwatch.Elapsed.TotalSeconds $stdoutText $stderrText ''
+                                if ($FailFast -and $row.Status -eq 'FAIL') {
+                                    $stopScheduling = $true
+                                }
+                                $doneAny = $true
+                            }
+                        }
+                        elseif ($w.Process.HasExited -or $timedOut) {
                             if ($timedOut) {
                                 Stop-ProcessTreeForce -Process $w.Process
                             }
@@ -893,6 +1736,7 @@ function Invoke-AgyTestSuiteMatrix {
                     }
                 }
             }
+            Stop-AgyPersistentPs1Pool -Workers $persistentWorkers
         }
 
         $hadFail = (@($results | Where-Object { $_.Status -eq 'FAIL' })).Count -gt 0
@@ -955,8 +1799,18 @@ function Invoke-AgyTestSuiteMatrix {
     finally {
         $overallSw.Stop()
         foreach ($w in $runningWorkers) {
-            Stop-ProcessTreeForce -Process $w.Process
-            try { $w.Process.Dispose() } catch {}
+            if ($w.IsPersistent) {
+                Stop-ProcessTreeForce -Process $w.Worker.Process
+                try { $w.Worker.Process.Dispose() } catch {}
+            }
+            else {
+                Stop-ProcessTreeForce -Process $w.Process
+                try { $w.Process.Dispose() } catch {}
+            }
+        }
+        Stop-AgyPersistentPs1Pool -Workers $persistentWorkers
+        if (-not [string]::IsNullOrWhiteSpace($workerScriptPath) -and [System.IO.File]::Exists($workerScriptPath)) {
+            try { [System.IO.File]::Delete($workerScriptPath) } catch {}
         }
         foreach ($cDir in $slotCacheDirs) {
             if ([System.IO.File]::Exists($cDir)) {

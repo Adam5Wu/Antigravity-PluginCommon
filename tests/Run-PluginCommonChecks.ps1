@@ -53,6 +53,34 @@ $suites = @(
         CiSafe     = $true
     },
     [pscustomobject]@{
+        Name   = 'PsUnitRunner'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonRunner.ps1'
+        Weight = 45
+        CiSafe = $true
+    },
+    [pscustomobject]@{
+        Name   = 'PsUnitRunnerPool'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonRunnerPool.ps1'
+        Weight = 42
+        CiSafe = $true
+    },
+    [pscustomobject]@{
+        Name   = 'PsUnitRunnerTimeout'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonRunnerTimeout.ps1'
+        Weight = 41
+        CiSafe = $true
+    },
+    [pscustomobject]@{
+        Name   = 'PsUnitRunnerCrash'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonRunnerCrash.ps1'
+        Weight = 40
+        CiSafe = $true
+    },
+    [pscustomobject]@{
         Name   = 'PsUnitCore'
         Kind   = 'ps1'
         Path   = Join-Path $PSScriptRoot 'Test-PluginCommon.ps1'

@@ -46,7 +46,7 @@ Run the full local verification suite from Windows PowerShell 5.1 by default to 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1
 ```
 
-Reserve `-CiOnly` for GitHub Actions CI (host-independent checks); locally, run the full suite by default. Pass `-Order` and `-OrderSeed` for deterministic test ordering or replay, `-NoRamTemp` to skip RAMDisk scratch redirection, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
+Reserve `-CiOnly` for GitHub Actions CI (host-independent checks); locally, run the full suite in parallel by default across shuffle, reverse, and canonical orders (reserve `-Sequential` / `-Serial` strictly for failure triage or reproduction). Pass `-Order` and `-OrderSeed` for deterministic test ordering or replay, `-NoRamTemp` to skip RAMDisk scratch redirection, `-JsonReport` to write a structured timing report, or `-Only` to run selected sub-suites.
 
 ## License
 

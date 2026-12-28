@@ -9,7 +9,7 @@ Every repository test runner uses `shared/test/TestRunnerCore.ps1` (`Invoke-AgyT
 | Flag | Behavior |
 | :--- | :--- |
 | `-Only` | Runs only the specified comma-separated or array list of sub-suite names. |
-| `-Sequential` | Disables parallel sub-suite execution (alias `-Serial`) and applies the selected test order to outer sub-suites. |
+| `-Sequential` | Disables parallel sub-suite execution (alias `-Serial`) and applies the selected test order to outer sub-suites; reserved strictly for triaging or reproducing failures rather than routine verification. |
 | `-Order` | Sets intra-file test order (shuffle, reverse, or canonical), defaulting to shuffle. |
 | `-OrderSeed` | Sets a positive 32-bit integer seed for deterministic shuffle replay; auto-generated when omitted. |
 | `-NoRamTemp` | Disables automatic CRB RAMDisk scratch redirection and keeps system temporary directories. |
@@ -24,7 +24,9 @@ All test suites must pass regardless of case execution order. By default, intra-
 - PowerShell suites use shared helpers from `shared/test/TestOrder.ps1` (Resolve-TestOrderConfig, Get-OrderedTestItems, Invoke-OrderedTestCases) or deferred-execution harnesses that register cases inside a try block, invoke registered execution before the finally block, and fail closed on completion if registered cases were never run.
 - JavaScript suites use `orderGuard.mjs` and Python suites use `test_order.py` (located under `shared/test/` so release packaging excludes them).
 - Runners propagate `AGY_TEST_ORDER` and `AGY_TEST_SEED` to child processes and record orderMode and orderSeed in `Write-PerfBudgetSummary` JSON output.
-- Outer parallel runs always schedule sub-suites heaviest-first (longest processing time) with bounded workers and process-tree cleanup in finally blocks to stay within wall-clock budgets, while sequential runs apply the active order mode to outer sub-suite selection.
+- Outer parallel runs are the standard mode for all routine verification checks (shuffle, reverse, and canonical), scheduling sub-suites heaviest-first (longest processing time) with CPU/SMT-aware bounded workers (`Resolve-AgyTestMaxWorkers`) and process-tree cleanup in finally blocks to stay within wall-clock budgets. Reserve sequential mode (`-Sequential` / `-Serial`) strictly for triaging or reproducing failures, where it applies the active order mode to outer sub-suite selection.
+- For parallel PowerShell suites without custom launch resolvers, `TestRunnerCore.ps1` maintains a bounded persistent worker pool that executes each suite inside a fresh isolated child runspace (restoring environment variables and working directory between jobs and respawning on timeout or crash). Suites that require an independent OS process opt out with `IsolatedProcess = $true`.
+- Default worker sizing queries processor core/thread topology and hypervisor state, counting physical cores at full weight and hyperthreads at half weight (`floor(P + 0.5 * (L - P))`, or `floor((L / 2) * 1.5)` on flat SMT hypervisor hosts), reserving 1 core for local responsiveness while leaving 0 reserve in CI, clamping to available drive-pool letters when `DriveQuota` is set, and honoring `MaxWorkers`, `AGY_TEST_MAX_WORKERS`, and `AGY_CPU_SMT` overrides.
 - Every test case must isolate its own temporary directories, ports, sidecar data directories, and environment or working-directory restorations inside try/finally blocks.
 
 ## RAMDisk Test Scratch Adoption
