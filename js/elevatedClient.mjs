@@ -104,6 +104,78 @@ function defaultResolveElevatedDataDir() {
   return path.join(getAntigravityAppDataDir(), 'sidecar_data', 'elevated-exec', 'broker', 'data');
 }
 
+export function inspectElevatedRuntime(dataDir, { isPidAlive } = {}) {
+  const runtimePath = path.join(path.resolve(String(dataDir || '')), 'runtime.json');
+  if (!fs.existsSync(runtimePath)) {
+    return {
+      exists: false,
+      parseError: null,
+      valid: false,
+      alive: false,
+      port: 0,
+      token: '',
+      pid: 0,
+      protocolVersion: null,
+      protocolValid: false,
+      protocolSupported: false,
+      version: null,
+      runtimePath,
+    };
+  }
+
+  let rt;
+  try {
+    rt = JSON.parse(stripBom(fs.readFileSync(runtimePath, 'utf8')));
+  } catch (parseErr) {
+    return {
+      exists: true,
+      parseError: parseErr?.message || String(parseErr),
+      valid: false,
+      alive: false,
+      port: 0,
+      token: '',
+      pid: 0,
+      protocolVersion: null,
+      protocolValid: false,
+      protocolSupported: false,
+      version: null,
+      runtimePath,
+    };
+  }
+
+  const port = Number(rt?.port || 0);
+  const token = typeof rt?.token === 'string' ? rt.token.trim() : '';
+  const pid = Number(rt?.pid || 0);
+  const valid = Number.isInteger(port) && port >= 1 && port <= 65535 && Boolean(token);
+  const alive = valid ? (typeof isPidAlive === 'function' ? Boolean(isPidAlive(pid)) : true) : false;
+
+  const rawProtocolVersion = rt?.protocolVersion;
+  let protocolVersion = null;
+  if (rawProtocolVersion === undefined || rawProtocolVersion === null) {
+    protocolVersion = 1;
+  } else if (Number.isInteger(rawProtocolVersion) && rawProtocolVersion >= 1) {
+    protocolVersion = rawProtocolVersion;
+  }
+  const protocolValid = protocolVersion !== null;
+  const protocolSupported = protocolVersion === REQUIRED_ELEVATED_PROTOCOL_VERSION;
+  const version = typeof rt?.version === 'string' && rt.version.trim() ? rt.version.trim() : null;
+
+  return {
+    exists: true,
+    parseError: null,
+    valid,
+    alive,
+    port,
+    token,
+    pid,
+    protocolVersion,
+    protocolValid,
+    protocolSupported,
+    version,
+    runtimePath,
+  };
+}
+
 export function createElevatedIpcClient({
   dataDirResolver = defaultResolveElevatedDataDir,
   callerPlugin = '',
@@ -125,39 +197,27 @@ export function createElevatedIpcClient({
   }
 
   function readRuntime() {
-    const runtimePath = path.join(resolveBrokerDir(), 'runtime.json');
-    if (!fs.existsSync(runtimePath)) {
+    const info = inspectElevatedRuntime(resolveBrokerDir());
+    if (!info.exists) {
       const err = new Error('Elevated Execution broker runtime.json is missing.');
       err.exitCode = 1203;
       err.code = 1203;
       throw err;
     }
-    let rt;
-    try {
-      rt = JSON.parse(stripBom(fs.readFileSync(runtimePath, 'utf8')));
-    } catch (parseErr) {
-      const err = new Error(`Invalid elevated-exec runtime.json: ${parseErr.message}`);
+    if (info.parseError) {
+      const err = new Error(`Invalid elevated-exec runtime.json: ${info.parseError}`);
       err.exitCode = 1203;
       err.code = 1203;
       throw err;
     }
-    const port = Number(rt?.port || 0);
-    const token = typeof rt?.token === 'string' ? rt.token.trim() : '';
-    const pid = Number(rt?.pid || 0);
-    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+    if (!info.valid) {
       const err = new Error('Elevated Execution broker runtime.json does not contain a valid port/token.');
       err.exitCode = 1203;
       err.code = 1203;
       throw err;
     }
 
-    const rawProtocolVersion = rt?.protocolVersion;
-    let protocolVersion;
-    if (rawProtocolVersion === undefined || rawProtocolVersion === null) {
-      protocolVersion = 1;
-    } else if (Number.isInteger(rawProtocolVersion) && rawProtocolVersion >= 1) {
-      protocolVersion = rawProtocolVersion;
-    } else {
+    if (!info.protocolValid) {
       const err = new Error(
         `Elevated Execution broker reported an invalid IPC protocol version (v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update or restart the Elevated Execution plugin.`
       );
@@ -168,22 +228,27 @@ export function createElevatedIpcClient({
       throw err;
     }
 
-    if (protocolVersion !== REQUIRED_ELEVATED_PROTOCOL_VERSION) {
+    if (!info.protocolSupported) {
       const msg =
-        protocolVersion < REQUIRED_ELEVATED_PROTOCOL_VERSION
-          ? `Elevated Execution broker is running an older IPC protocol (v${protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update the Elevated Execution plugin to v2.0.0+.`
-          : `Elevated Execution broker is running a newer IPC protocol (v${protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} expected). Update the calling plugin.`;
+        info.protocolVersion < REQUIRED_ELEVATED_PROTOCOL_VERSION
+          ? `Elevated Execution broker is running an older IPC protocol (v${info.protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update the Elevated Execution plugin to v2.0.0+.`
+          : `Elevated Execution broker is running a newer IPC protocol (v${info.protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} expected). Update the calling plugin.`;
       const err = new Error(msg);
       err.exitCode = 1203;
       err.code = 'ELEVATED_PROTOCOL_UNSUPPORTED';
-      err.detectedProtocolVersion = protocolVersion;
+      err.detectedProtocolVersion = info.protocolVersion;
       err.requiredProtocolVersion = REQUIRED_ELEVATED_PROTOCOL_VERSION;
       throw err;
     }
 
-    const version =
-      typeof rt?.version === 'string' && rt.version.trim() ? rt.version.trim() : null;
-    return { port, token, pid, protocolVersion, version, runtimePath };
+    return {
+      port: info.port,
+      token: info.token,
+      pid: info.pid,
+      protocolVersion: info.protocolVersion,
+      version: info.version,
+      runtimePath: info.runtimePath,
+    };
   }
 
   async function request({

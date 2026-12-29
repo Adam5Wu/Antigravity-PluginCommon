@@ -12,6 +12,8 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
+. (Join-Path $repoRoot 'ps\FileAtomic.ps1')
+. (Join-Path $repoRoot 'ps\ProcessLiveness.ps1')
 . (Join-Path $repoRoot 'ps\Mirror-PluginFiles.ps1')
 . (Join-Path $repoRoot 'test\TestCliResolvers.ps1')
 . (Join-Path $repoRoot 'test\TestOrder.ps1')
@@ -251,6 +253,8 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\test\test_order.py'), 'def resolve_test_order(): pass', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\tests\x.ps1'), 'x', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\SafeDelete.ps1'), '# safe', $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\FileAtomic.ps1'), '# atomic', $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\ProcessLiveness.ps1'), '# liveness', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\Mirror-PluginFiles.ps1'), '# mirror', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\TestRamScratch.ps1'), '# scratch', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\dataDir.mjs'), 'export const x = 1;', $utf8NoBom)
@@ -283,6 +287,9 @@ try {
             $sortedNames = [string[]]@($names.Clone())
             [System.Array]::Sort($sortedNames, [System.StringComparer]::Ordinal)
             Assert-Equal ($names -join '|') ($sortedNames -join '|') 'Zip entries must be ordinal-sorted'
+            Assert-True ($names -contains 'shared/ps/SafeDelete.ps1') 'shared SafeDelete.ps1 included'
+            Assert-True ($names -contains 'shared/ps/FileAtomic.ps1') 'shared FileAtomic.ps1 included unconditionally'
+            Assert-True ($names -contains 'shared/ps/ProcessLiveness.ps1') 'shared ProcessLiveness.ps1 included unconditionally'
             Assert-True ($names -contains 'shared/ps/Mirror-PluginFiles.ps1') 'shared runtime PS included'
             Assert-True ($names -contains 'shared/js/dataDir.mjs') 'shared runtime JS included'
             Assert-True ($names -contains 'shared/js/classicUiBundle.mjs') 'shared classicUiBundle.mjs runtime JS included'
@@ -754,6 +761,211 @@ try {
         Assert-Equal $matOut.Summary.TotalPassed 1 'Matrix reports 1 PASS'
         Assert-Equal $matOut.Summary.TotalSkipped 1 'Matrix reports 1 SKIP'
         Assert-Equal $matOut.Summary.TotalFailed 1 'Matrix reports 1 FAIL'
+    }
+
+    Register-TestCase 'SafeDelete: long (>260-char) trees/roots, device-namespace, dot/slash & UNC share-root guards' {
+        # 1. Deep (>260-char) nested directory tree deletion
+        $longTreeRoot = Join-Path $tempRoot 'long_tree'
+        $cur = $longTreeRoot
+        for ($i = 1; $i -le 6; $i++) {
+            $cur = Join-Path $cur ('segment_' + $i + '_' + ('x' * 40))
+        }
+        Assert-True ($cur.Length -gt 280) "Nested path exceeds 260 chars ($($cur.Length))"
+        [void][System.IO.Directory]::CreateDirectory("\\?\$cur")
+        $deepFile = "\\?\$cur\deep_file.txt"
+        [System.IO.File]::WriteAllText($deepFile, 'deep')
+        Remove-DirectoryReparseSafe -Path $longTreeRoot
+        Assert-True (-not [System.IO.Directory]::Exists("\\?\$longTreeRoot")) 'Deep >260-char tree deleted cleanly'
+
+        # 2. Direct unprefixed >= 260-char root deletion
+        $directParent = Join-Path $tempRoot ('direct_root_' + ('a' * 120))
+        $needLen = [Math]::Max(40, 265 - $directParent.Length)
+        $directLongRoot = Join-Path $directParent ('b' * $needLen)
+        Assert-True ($directLongRoot.Length -ge 260) "Direct root >= 260 chars ($($directLongRoot.Length))"
+        [void][System.IO.Directory]::CreateDirectory("\\?\$directLongRoot")
+        [System.IO.File]::WriteAllText("\\?\$directLongRoot\leaf.txt", 'leaf')
+        Remove-DirectoryReparseSafe -Path $directLongRoot
+        Assert-True (-not [System.IO.Directory]::Exists("\\?\$directLongRoot")) 'Direct unprefixed >=260-char root deleted'
+        Remove-DirectoryReparseSafe -Path $directParent
+
+        # 3. Duplicate internal backslashes collapse on valid \\?\ path
+        $dupSub = Join-Path $tempRoot 'dup_slash_dir\child'
+        [void][System.IO.Directory]::CreateDirectory($dupSub)
+        [System.IO.File]::WriteAllText((Join-Path $dupSub 'ok.txt'), '1')
+        $extDup = "\\?\$($tempRoot)\dup_slash_dir\\child"
+        Remove-DirectoryReparseSafe -Path $extDup
+        Assert-True (-not [System.IO.Directory]::Exists($dupSub)) 'Duplicate backslashes collapsed on \\?\ path'
+
+        # 4. Reject \\.\ device namespace, ./.. on \\?\ paths, long .. traversal, and \\?\UNC\ share roots
+        $longTraversal = 'C:\' + ('d' * 250) + '\..\escape'
+        $longDevice = '\\.\C:\' + ('e' * 255)
+        foreach ($badPath in @(
+            '\\.\C:\temp',
+            '\\.\PhysicalDrive0',
+            $longDevice,
+            '\\?\C:\foo\..\bar',
+            '\\?\C:\foo\.\bar',
+            '\\?\C:\foo\\..\bar',
+            '\\?\UNC\server\share\foo\..\bar',
+            '\\?\UNC\server\share\.\bar',
+            $longTraversal,
+            '\\?\C:\',
+            '\\?\UNC\server\share',
+            '\\?\UNC\server\share\',
+            '\\server\share'
+        )) {
+            $threwBad = $false
+            try { Remove-DirectoryReparseSafe -Path $badPath } catch { $threwBad = $true }
+            Assert-True $threwBad "SafeDelete must reject '$badPath'"
+        }
+    }
+
+    Register-TestCase 'FileAtomic: Write-FileAtomicUtf8 empty string, UTF-8 no-BOM, -EnsureParentDir, retry & cleanup' {
+        $faDir = Join-Path $tempRoot 'file_atomic'
+        [void][System.IO.Directory]::CreateDirectory($faDir)
+
+        # 1. Empty string + -EnsureParentDir + no BOM
+        $emptyTarget = Join-Path $faDir 'nested\sub\empty.txt'
+        Write-FileAtomicUtf8 -Path $emptyTarget -Content '' -EnsureParentDir
+        Assert-True ([System.IO.File]::Exists($emptyTarget)) 'Empty string file created with -EnsureParentDir'
+        Assert-Equal ([System.IO.File]::ReadAllBytes($emptyTarget)).Length 0 'Empty string writes 0 bytes'
+
+        # 2. Non-ASCII UTF-8 without BOM
+        $utfTarget = Join-Path $faDir 'utf8.txt'
+        $sampleText = "hello-$([char]0x00E9)-$([char]0x4E2D)"
+        Write-FileAtomicUtf8 -Path $utfTarget -Content $sampleText
+        $utfBytes = [System.IO.File]::ReadAllBytes($utfTarget)
+        Assert-True (-not ($utfBytes.Length -ge 3 -and $utfBytes[0] -eq 0xEF -and $utfBytes[1] -eq 0xBB -and $utfBytes[2] -eq 0xBF)) 'Write-FileAtomicUtf8 writes no BOM'
+        Assert-Equal ([System.Text.Encoding]::UTF8.GetString($utfBytes)) $sampleText 'UTF-8 content round-trips'
+
+        # 3. Retry loop recovers from transient file lock contention
+        $lockTarget = Join-Path $faDir 'contended.txt'
+        [System.IO.File]::WriteAllText($lockTarget, 'before', (New-Object System.Text.UTF8Encoding($false)))
+        $lockReady = New-Object System.Threading.ManualResetEventSlim($false)
+        $psLocker = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $null = $psLocker.AddScript({
+                param($TargetPath, $ReadyEvent)
+                $fs = [System.IO.File]::Open($TargetPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                try {
+                    $ReadyEvent.Set()
+                    Start-Sleep -Milliseconds 120
+                }
+                finally {
+                    $fs.Dispose()
+                }
+            }).AddArgument($lockTarget).AddArgument($lockReady)
+            $asyncLock = $psLocker.BeginInvoke()
+            $null = $lockReady.Wait(5000)
+            Write-FileAtomicUtf8 -Path $lockTarget -Content 'after-retry'
+            $null = $psLocker.EndInvoke($asyncLock)
+        }
+        finally {
+            $lockReady.Dispose()
+            $psLocker.Dispose()
+        }
+        Assert-Equal ([System.IO.File]::ReadAllText($lockTarget)) 'after-retry' 'Retry loop succeeded after lock release'
+
+        # 4. Cleanup temp file on failure (target is an existing directory)
+        $dirAsTarget = Join-Path $faDir 'blocking_dir'
+        [void][System.IO.Directory]::CreateDirectory($dirAsTarget)
+        $threwDir = $false
+        try { Write-FileAtomicUtf8 -Path $dirAsTarget -Content 'fail' } catch { $threwDir = $true }
+        Assert-True $threwDir 'Writing over directory must throw'
+        Assert-Equal (@(Get-ChildItem -LiteralPath $faDir -Filter '*.tmp.*')).Count 0 'Failed atomic write cleans up temp files'
+    }
+
+    Register-TestCase 'ProcessLiveness: Get-AgyProcessLiveness & Get-AgyProcessStartFileTimeUtc handling' {
+        # 1. Live process ($PID)
+        $self = Get-AgyProcessLiveness -ProcessId ([int]$PID)
+        Assert-True $self.Exists 'Current process exists'
+        Assert-True $self.Alive 'Current process is alive'
+        Assert-True (-not $self.Unverified) 'Current process is verified'
+        Assert-Equal $self.Win32Error 0 'Current process Win32Error is 0'
+        Assert-True ($self.StartFileTimeUtc -match '^\d+$') 'Current process has numeric StartFileTimeUtc'
+        Assert-Equal (Get-AgyProcessStartFileTimeUtc -ProcessId ([int]$PID)) $self.StartFileTimeUtc 'Get-AgyProcessStartFileTimeUtc matches'
+
+        # 2. Invalid & exited process -> dead
+        $badPid = Get-AgyProcessLiveness -ProcessId 0
+        Assert-True (-not $badPid.Exists) 'PID 0 does not exist'
+        Assert-True (-not $badPid.Alive) 'PID 0 is not alive'
+        Assert-Equal $badPid.Win32Error 87 'PID 0 returns ERROR_INVALID_PARAMETER (87)'
+
+        $proc = [System.Diagnostics.Process]::Start('cmd.exe', '/d /c exit 0')
+        $deadPid = $proc.Id
+        $proc.WaitForExit()
+        $proc.Dispose()
+        $dead = Get-AgyProcessLiveness -ProcessId $deadPid
+        Assert-True (-not $dead.Exists) 'Exited process does not exist'
+        Assert-True (-not $dead.Alive) 'Exited process is not alive'
+        Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId $deadPid)) 'Dead PID start time is null'
+
+        # 3. Protected System PID (4) fails closed with ERROR_ACCESS_DENIED (5) when non-elevated
+        $sysInfo = Get-AgyProcessLiveness -ProcessId 4
+        Assert-True $sysInfo.Alive 'System PID 4 fails closed as Alive'
+        if ($sysInfo.Win32Error -eq 5) {
+            Assert-True $sysInfo.Unverified 'Access denied (5) marks Unverified'
+            Assert-True ($null -eq $sysInfo.StartFileTimeUtc) 'Access denied (5) returns null StartFileTimeUtc'
+            Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId 4)) 'Get-AgyProcessStartFileTimeUtc returns null on access denied'
+        }
+
+        # 4. Unverified (ft == 0 or access denied) returns $null from Get-AgyProcessStartFileTimeUtc
+        $origLiveness = ${function:Get-AgyProcessLiveness}
+        try {
+            Set-Item -Path 'Function:\Get-AgyProcessLiveness' -Value {
+                param([int]$ProcessId)
+                return [pscustomobject]@{
+                    Exists           = $true
+                    Alive            = $true
+                    Unverified       = $true
+                    StartFileTimeUtc = $null
+                    Win32Error       = 0
+                }
+            }
+            Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId 1234)) 'ft == 0 Unverified returns null start time'
+        }
+        finally {
+            Set-Item -Path 'Function:\Get-AgyProcessLiveness' -Value $origLiveness
+        }
+    }
+
+    Register-TestCase 'Mirror-PluginFiles: Sync-PluginBundleFiles prunes unpopulated OptionalFiles post-CopyMap/MirrorDirs without double-counting' {
+        $src = Join-Path $tempRoot 'opt_prune_src'
+        $dst = Join-Path $tempRoot 'opt_prune_dst'
+        foreach ($d in @('docs', 'sub')) {
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $src $d))
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $dst $d))
+        }
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $dst 'stale_opt_dir'))
+        [System.IO.File]::WriteAllText((Join-Path $dst 'stale_opt_dir\old.txt'), 'old')
+
+        [System.IO.File]::WriteAllText((Join-Path $src 'README.md'), 'new readme')
+        [System.IO.File]::WriteAllText((Join-Path $src 'docs\ARCH.md'), 'arch')
+        [System.IO.File]::WriteAllText((Join-Path $src 'sub\source_mapped.txt'), 'mapped')
+
+        [System.IO.File]::WriteAllText((Join-Path $dst 'README.md'), 'old readme')
+        [System.IO.File]::WriteAllText((Join-Path $dst 'CHANGELOG.md'), 'stale changelog')
+        [System.IO.File]::WriteAllText((Join-Path $dst 'docs\ARCH.md'), 'old arch')
+        [System.IO.File]::WriteAllText((Join-Path $dst 'docs\EXTRA.md'), 'stale extra')
+        [System.IO.File]::WriteAllText((Join-Path $dst 'mapped.txt'), 'old mapped')
+
+        $syncRes = Sync-PluginBundleFiles `
+            -SourceRoot $src `
+            -DestRoot $dst `
+            -BundleFiles @('README.md') `
+            -OptionalFiles @('README.md', 'CHANGELOG.md', 'CHANGELOG.md', 'docs\ARCH.md', 'docs\EXTRA.md', 'mapped.txt', 'stale_opt_dir', 'never_existed.txt') `
+            -CopyMap @{ 'mapped.txt' = 'sub\source_mapped.txt' } `
+            -MirrorDirs @('docs') `
+            -PruneDirs @('docs')
+
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst 'README.md'))) 'Populated optional BundleFile preserved'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst 'mapped.txt'))) 'CopyMap file preserved despite being in OptionalFiles'
+        Assert-Equal ([System.IO.File]::ReadAllText((Join-Path $dst 'mapped.txt'))) 'mapped' 'CopyMap content applied'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst 'docs\ARCH.md'))) 'MirrorDirs file preserved despite being in OptionalFiles'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $dst 'CHANGELOG.md'))) 'Missing optional file pruned'
+        Assert-True (-not [System.IO.File]::Exists((Join-Path $dst 'docs\EXTRA.md'))) 'Missing optional file in MirrorDirs pruned'
+        Assert-True (-not [System.IO.Directory]::Exists((Join-Path $dst 'stale_opt_dir'))) 'Missing optional directory pruned'
+        Assert-Equal $syncRes.PrunedCount 3 'Exact PrunedCount without double-counting duplicates or PruneDirs overlap'
     }
 
     Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommon' -InvokeCase {

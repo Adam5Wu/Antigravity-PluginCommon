@@ -8,149 +8,14 @@ Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot 'SafeDelete.ps1')
 
-function Initialize-AgyTestNativeProcType {
-    [CmdletBinding()]
-    param()
-
-    if ($null -ne ([System.Management.Automation.PSTypeName]'AgyTestNativeProc').Type) {
-        return
-    }
-
-    Add-Type -TypeDefinition @'
-using System;
-using System.Globalization;
-using System.Runtime.InteropServices;
-
-public static class AgyTestNativeProc {
-    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-    public const uint STILL_ACTIVE = 259;
-    public const int ERROR_ACCESS_DENIED = 5;
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct FILETIME {
-        public uint dwLowDateTime;
-        public uint dwHighDateTime;
-    }
-
-    public sealed class ProcessLivenessResult {
-        public bool Exists { get; set; }
-        public bool Alive { get; set; }
-        public bool Unverified { get; set; }
-        public string StartFileTimeUtc { get; set; }
-        public int Win32Error { get; set; }
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetProcessTimes(
-        IntPtr hProcess,
-        out FILETIME lpCreationTime,
-        out FILETIME lpExitTime,
-        out FILETIME lpKernelTime,
-        out FILETIME lpUserTime);
-
-    public static ProcessLivenessResult QueryProcess(int pid) {
-        if (pid <= 0) {
-            return new ProcessLivenessResult {
-                Exists = false,
-                Alive = false,
-                Unverified = false,
-                StartFileTimeUtc = null,
-                Win32Error = 87
-            };
-        }
-
-        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)pid);
-        if (handle == IntPtr.Zero) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ERROR_ACCESS_DENIED) {
-                return new ProcessLivenessResult {
-                    Exists = true,
-                    Alive = true,
-                    Unverified = true,
-                    StartFileTimeUtc = null,
-                    Win32Error = err
-                };
-            }
-            return new ProcessLivenessResult {
-                Exists = false,
-                Alive = false,
-                Unverified = false,
-                StartFileTimeUtc = null,
-                Win32Error = err
-            };
-        }
-
-        try {
-            uint exitCode;
-            if (GetExitCodeProcess(handle, out exitCode) && exitCode != STILL_ACTIVE) {
-                return new ProcessLivenessResult {
-                    Exists = false,
-                    Alive = false,
-                    Unverified = false,
-                    StartFileTimeUtc = null,
-                    Win32Error = 0
-                };
-            }
-
-            FILETIME cTime, eTime, kTime, uTime;
-            if (GetProcessTimes(handle, out cTime, out eTime, out kTime, out uTime)) {
-                ulong ft = ((ulong)cTime.dwHighDateTime << 32) | (uint)cTime.dwLowDateTime;
-                if (ft == 0UL) {
-                    return new ProcessLivenessResult {
-                        Exists = true,
-                        Alive = true,
-                        Unverified = true,
-                        StartFileTimeUtc = null,
-                        Win32Error = 0
-                    };
-                }
-                return new ProcessLivenessResult {
-                    Exists = true,
-                    Alive = true,
-                    Unverified = false,
-                    StartFileTimeUtc = ft.ToString(CultureInfo.InvariantCulture),
-                    Win32Error = 0
-                };
-            }
-
-            int ptErr = Marshal.GetLastWin32Error();
-            return new ProcessLivenessResult {
-                Exists = true,
-                Alive = true,
-                Unverified = true,
-                StartFileTimeUtc = null,
-                Win32Error = ptErr
-            };
-        }
-        finally {
-            CloseHandle(handle);
-        }
-    }
-}
-'@
+$script:FileAtomicPath = Join-Path $PSScriptRoot 'FileAtomic.ps1'
+if ((-not (Get-Command 'Write-FileAtomicUtf8' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:FileAtomicPath)) {
+    . $script:FileAtomicPath
 }
 
-function Get-AgyTestProcessLiveness {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [int]$ProcessId
-    )
-
-    Initialize-AgyTestNativeProcType
-    return [AgyTestNativeProc]::QueryProcess($ProcessId)
+$script:ProcessLivenessPath = Join-Path $PSScriptRoot 'ProcessLiveness.ps1'
+if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:ProcessLivenessPath)) {
+    . $script:ProcessLivenessPath
 }
 
 function Get-AgyTestJsonPropertyValue {
@@ -364,9 +229,11 @@ function Resolve-AgyTestCrbDataDir {
 function Resolve-AgyTestLowSpaceWarnPct {
     [CmdletBinding()]
     param(
-        [AllowNull()][object]$BuildConfig
+        [AllowNull()][object]$BuildConfig,
+        [Parameter(Mandatory = $false)][int]$DefaultPct = 10
     )
 
+    $fallback = [Math]::Min(20, [Math]::Max(5, $DefaultPct))
     $rawPct = Get-AgyTestJsonPropertyValue $BuildConfig 'lowSpaceWarnPct' $null
     if ($null -ne $rawPct -and ($rawPct -is [ValueType]) -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
         try {
@@ -380,7 +247,7 @@ function Resolve-AgyTestLowSpaceWarnPct {
         }
         catch {}
     }
-    return 10
+    return $fallback
 }
 
 function Read-AgyTestLowSpaceWarnPctFromConfigFile {
@@ -405,19 +272,7 @@ function Read-AgyTestLowSpaceWarnPctFromConfigFile {
             return $fallback
         }
         $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
-        if ($null -eq $bld) {
-            return $fallback
-        }
-        $rawPct = Get-AgyTestJsonPropertyValue $bld 'lowSpaceWarnPct' $null
-        if ($null -ne $rawPct -and ($rawPct -is [ValueType]) -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
-            $dblVal = [double]$rawPct
-            if (-not [double]::IsNaN($dblVal) -and -not [double]::IsInfinity($dblVal) -and $dblVal -ge 5 -and $dblVal -le 20) {
-                $intVal = [int]$dblVal
-                if ([double]$intVal -eq $dblVal) {
-                    return $intVal
-                }
-            }
-        }
+        return (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $bld -DefaultPct $fallback)
     }
     catch {}
     return $fallback
@@ -483,38 +338,12 @@ function Resolve-AgyTestActiveRamRootFromConfig {
     }
 }
 
-function Write-AgyTestAtomicUtf8NoBom {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Content
-    )
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tmpPath = "$fullPath.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
-    try {
-        [System.IO.File]::WriteAllText($tmpPath, $Content, $utf8NoBom)
-        if ([System.IO.File]::Exists($fullPath)) {
-            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-        }
-        else {
-            [System.IO.File]::Move($tmpPath, $fullPath)
-        }
-    }
-    finally {
-        if ([System.IO.File]::Exists($tmpPath)) {
-            try { [System.IO.File]::Delete($tmpPath) } catch {}
-        }
-    }
-}
-
-function Send-AgyTestIpcNotify {
+function Send-AgyCrbIpcNotify {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$DataDir,
-        [Parameter(Mandatory = $true)][string]$Project,
-        [Parameter(Mandatory = $true)][ValidateSet('active', 'idle')][string]$State,
+        [Parameter(Mandatory = $true)][string]$EventName,
+        [Parameter(Mandatory = $false)][hashtable]$Payload = @{},
         [Parameter(Mandatory = $false)][int]$TimeoutMs = 200
     )
 
@@ -553,11 +382,15 @@ function Send-AgyTestIpcNotify {
             }
         }
 
-        $bodyJson = ([ordered]@{
-            event   = 'test-lock-change'
-            project = $Project
-            state   = $State
-        }) | ConvertTo-Json -Depth 4 -Compress
+        $bodyObj = [ordered]@{ event = $EventName }
+        if ($null -ne $Payload) {
+            foreach ($k in $Payload.Keys) {
+                if ([string]$k -ne 'event') {
+                    $bodyObj[[string]$k] = $Payload[$k]
+                }
+            }
+        }
+        $bodyJson = $bodyObj | ConvertTo-Json -Depth 4 -Compress
         $bodyBytes = $utf8NoBom.GetBytes($bodyJson)
 
         $req = [System.Net.HttpWebRequest]([System.Net.WebRequest]::Create("http://127.0.0.1:$port/ipc/notify"))
@@ -592,25 +425,20 @@ function Send-AgyTestIpcNotify {
     }
 }
 
-function Test-AgyTestVerifiedProcessAlive {
+function Send-AgyTestIpcNotify {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][int]$ProcessId,
-        [AllowEmptyString()][AllowNull()][string]$ExpectedStartFileTimeUtc
+        [Parameter(Mandatory = $true)][string]$DataDir,
+        [Parameter(Mandatory = $true)][string]$Project,
+        [Parameter(Mandatory = $true)][ValidateSet('active', 'idle')][string]$State,
+        [Parameter(Mandatory = $false)][int]$TimeoutMs = 200
     )
 
-    if ($ProcessId -le 0 -or [string]::IsNullOrWhiteSpace($ExpectedStartFileTimeUtc) -or ($ExpectedStartFileTimeUtc -notmatch '^\d+$')) {
-        return $false
-    }
-
-    $info = Get-AgyTestProcessLiveness -ProcessId $ProcessId
-    if (-not $info.Alive) {
-        return $false
-    }
-    if ($info.Unverified -or [string]::IsNullOrWhiteSpace($info.StartFileTimeUtc)) {
-        return $true
-    }
-    return ($info.StartFileTimeUtc -ceq $ExpectedStartFileTimeUtc)
+    return (Send-AgyCrbIpcNotify `
+        -DataDir $DataDir `
+        -EventName 'test-lock-change' `
+        -Payload @{ project = $Project; state = $State } `
+        -TimeoutMs $TimeoutMs)
 }
 
 function Get-AgyTestLocksSnapshot {
@@ -727,7 +555,7 @@ function Get-AgyTestLocksSnapshot {
             continue
         }
 
-        $procInfo = Get-AgyTestProcessLiveness -ProcessId $lockPid
+        $procInfo = Get-AgyProcessLiveness -ProcessId $lockPid
         $isAlive = $false
         $isUnverified = $false
         if ($procInfo.Alive) {
@@ -976,7 +804,7 @@ function New-AgyTestRunLockAndDir {
         [AllowEmptyString()][AllowNull()][string]$ProjectName = ''
     )
 
-    $procInfo = Get-AgyTestProcessLiveness -ProcessId ([int]$PID)
+    $procInfo = Get-AgyProcessLiveness -ProcessId ([int]$PID)
     if (-not $procInfo.Alive -or $procInfo.Unverified -or [string]::IsNullOrWhiteSpace($procInfo.StartFileTimeUtc)) {
         return [pscustomobject]@{ Success = $false; FallbackReason = 'process-start-time-unavailable'; RunDir = $null; LockPath = $null; SafeProject = $null }
     }
@@ -1001,7 +829,7 @@ function New-AgyTestRunLockAndDir {
         startedAt        = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
     }) | ConvertTo-Json -Depth 4
 
-    Write-AgyTestAtomicUtf8NoBom -Path $lockPath -Content ($lockPayload + "`n")
+    Write-FileAtomicUtf8 -Path $lockPath -Content ($lockPayload + "`n")
 
     # Publish-then-check
     if ($Target.IsOverride) {

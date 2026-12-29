@@ -172,6 +172,8 @@ function Test-SharedRuntimeRelPath {
 
     if ($RelInSharedForward -ieq 'LICENSE') { return $true }
     if ($RelInSharedForward -ieq 'ps/SafeDelete.ps1') { return $true }
+    if ($RelInSharedForward -ieq 'ps/FileAtomic.ps1') { return $true }
+    if ($RelInSharedForward -ieq 'ps/ProcessLiveness.ps1') { return $true }
     if ($RelInSharedForward -ieq 'ps/Mirror-PluginFiles.ps1') { return $true }
     if ($RelInSharedForward -ilike 'js/*.mjs') { return $true }
     if ($RelInSharedForward -ilike 'ui/*.js') { return $true }

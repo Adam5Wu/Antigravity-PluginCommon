@@ -43,10 +43,7 @@ export async function apiJson(path, options = {}, env = globalThis) {
     const err = new Error(data?.error || `HTTP ${res.status}`);
     err.httpStatus = res.status;
     err.code = data?.code ?? null;
-    err.trust = data?.trust ?? null;
-    err.resolutionPlan = data?.resolutionPlan ?? null;
-    err.migrationPlan = data?.migrationPlan ?? null;
-    err.state = data?.state ?? null;
+    err.data = data;
     throw err;
   }
   return data;

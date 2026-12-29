@@ -19,10 +19,12 @@ import {
   jsonError,
   loadSidecarSdk,
   readSidecarVersion,
+  registerClassicUiRoutes,
   registerShutdownHandlers,
 } from '../js/sidecarBootstrap.mjs';
 import {
   getAntigravityAppDataDir,
+  hardenDataDirAcls,
   isWindowsReservedName,
   resolveCrbDataDir,
   resolveOwnSidecarDataDir,
@@ -34,7 +36,13 @@ import {
   REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
   encodeProvisionerWireArgs,
+  inspectElevatedRuntime,
 } from '../js/elevatedClient.mjs';
+import {
+  writeFileAtomicAsync,
+  writeFileAtomicSync,
+  writeJsonAtomicSync,
+} from '../js/fsAtomic.mjs';
 import {
   deleteDirectorySafeSync,
   emptyDirectoryReparseSafeSync,
@@ -710,10 +718,14 @@ const jsUnitCases = [
           err.message === 'Untrusted archive' &&
           err.httpStatus === 409 &&
           err.code === 'AIM_TRUST_REQUIRED' &&
-          err.trust?.status === 'unpinned' &&
-          err.resolutionPlan?.options?.[0] === 'a' &&
-          err.migrationPlan?.mode === 'OnDisk' &&
-          err.state?.seq === 9
+          err.data?.trust?.status === 'unpinned' &&
+          err.data?.resolutionPlan?.options?.[0] === 'a' &&
+          err.data?.migrationPlan?.mode === 'OnDisk' &&
+          err.data?.state?.seq === 9 &&
+          !Object.hasOwn(err, 'trust') &&
+          !Object.hasOwn(err, 'resolutionPlan') &&
+          !Object.hasOwn(err, 'migrationPlan') &&
+          !Object.hasOwn(err, 'state')
       );
 
       // ESP HTTP 200 with ok: false throws by default, and respects throwOnOkFalse: false
@@ -1578,6 +1590,531 @@ const jsUnitCases = [
         }
       } finally {
         deleteDirectorySafeSync(tmpBrokerDir);
+      }
+    },
+  },
+  {
+    name: 'sidecarBootstrap: createSidecarApp registerSignalHandlers:false, startup cleanup, and close fallback',
+    fn: async () => {
+      const watchedEvents = ['SIGINT', 'SIGTERM', 'SIGHUP', 'beforeExit'];
+      const snapshotListeners = () => Object.fromEntries(watchedEvents.map((ev) => [ev, process.listenerCount(ev)]));
+
+      // 1. registerSignalHandlers: false skips attaching process listeners + app.close() fallback
+      const baseCounts = snapshotListeners();
+      const closeEvents = [];
+      const noSigLifecycle = createSidecarApp({
+        createApp: () => ({
+          run: () => ({ ok: true }),
+          close: async () => closeEvents.push('app.close'),
+        }),
+        onStart: () => closeEvents.push('onStart'),
+        onShutdown: (_app, reason) => closeEvents.push(`onShutdown:${reason}`),
+        cleanup: (_app, reason) => closeEvents.push(`cleanup:${reason}`),
+      });
+      const noSigHandle = await noSigLifecycle.start({ registerSignalHandlers: false });
+      assert.deepEqual(snapshotListeners(), baseCounts);
+      await noSigHandle.stop('manual');
+      assert.deepEqual(closeEvents, ['onStart', 'onShutdown:manual', 'cleanup:manual', 'app.close']);
+      assert.deepEqual(snapshotListeners(), baseCounts);
+
+      // 2. app.run() throws after onStart -> detaches signals, invokes onShutdown/cleanup, calls app.close(), rethrows
+      const runFailEvents = [];
+      const runFailLifecycle = createSidecarApp({
+        createApp: () => ({
+          run: () => {
+            runFailEvents.push('run');
+            throw new Error('run boom');
+          },
+          close: () => runFailEvents.push('app.close'),
+        }),
+        onStart: () => runFailEvents.push('onStart'),
+        onShutdown: (_app, reason) => runFailEvents.push(`onShutdown:${reason}`),
+        cleanup: (_app, reason) => runFailEvents.push(`cleanup:${reason}`),
+        logger: { error: () => {} },
+      });
+      const preRunCounts = snapshotListeners();
+      await assert.rejects(() => runFailLifecycle.start(), /run boom/);
+      assert.deepEqual(snapshotListeners(), preRunCounts);
+      assert.deepEqual(runFailEvents, ['onStart', 'run', 'onShutdown:start-error', 'cleanup:start-error', 'app.close']);
+
+      // 3. onServer throws after onStart + app.run() -> detaches signals, runs hooks, stops app, rethrows
+      const serverFailEvents = [];
+      const serverFailLifecycle = createSidecarApp({
+        createApp: () => ({
+          run: () => {
+            serverFailEvents.push('run');
+            return { port: 1234 };
+          },
+          stop: () => serverFailEvents.push('app.stop'),
+        }),
+        onStart: () => serverFailEvents.push('onStart'),
+        onServer: () => {
+          serverFailEvents.push('onServer');
+          throw new Error('onServer boom');
+        },
+        onShutdown: (_app, reason) => serverFailEvents.push(`onShutdown:${reason}`),
+        cleanup: (_app, reason) => serverFailEvents.push(`cleanup:${reason}`),
+        logger: { error: () => {} },
+      });
+      const preServerCounts = snapshotListeners();
+      await assert.rejects(() => serverFailLifecycle.start(), /onServer boom/);
+      assert.deepEqual(snapshotListeners(), preServerCounts);
+      assert.deepEqual(serverFailEvents, [
+        'onStart',
+        'run',
+        'onServer',
+        'onShutdown:start-error',
+        'cleanup:start-error',
+        'app.stop',
+      ]);
+
+      // 4. onStart throws before app.run() -> detaches signals, runs hooks, does NOT stop unstarted app
+      const startFailEvents = [];
+      const startFailLifecycle = createSidecarApp({
+        createApp: () => ({
+          run: () => startFailEvents.push('run'),
+          stop: () => startFailEvents.push('app.stop'),
+        }),
+        onStart: () => {
+          startFailEvents.push('onStart');
+          throw new Error('onStart boom');
+        },
+        onShutdown: (_app, reason) => startFailEvents.push(`onShutdown:${reason}`),
+        cleanup: (_app, reason) => startFailEvents.push(`cleanup:${reason}`),
+        logger: { error: () => {} },
+      });
+      await assert.rejects(() => startFailLifecycle.start(), /onStart boom/);
+      assert.deepEqual(snapshotListeners(), preServerCounts);
+      assert.deepEqual(startFailEvents, ['onStart', 'onShutdown:start-error', 'cleanup:start-error']);
+    },
+  },
+  {
+    name: 'sidecarBootstrap: readSidecarVersion supports { prefix: "" } vs default "v" prefix',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_ver_prefix_');
+      try {
+        const pluginDir = path.join(tmpRoot, 'plugin');
+        const webRoot = path.join(pluginDir, 'sidecars', 'demo');
+        fs.mkdirSync(webRoot, { recursive: true });
+
+        fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ version: '2.0.0' }), 'utf8');
+        assert.equal(readSidecarVersion(webRoot), 'v2.0.0');
+        assert.equal(readSidecarVersion(webRoot, { prefix: '' }), '2.0.0');
+        assert.equal(readSidecarVersion(webRoot, { prefix: 'rel-' }), 'rel-2.0.0');
+
+        fs.writeFileSync(path.join(webRoot, 'package.json'), JSON.stringify({ version: 'v3.1.4-rc.2' }), 'utf8');
+        assert.equal(readSidecarVersion(webRoot), 'v3.1.4-rc.2');
+        assert.equal(readSidecarVersion(webRoot, { prefix: '' }), '3.1.4-rc.2');
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'sidecarBootstrap: registerClassicUiRoutes serves dynamic bundle, mtime CSS, transformIndexHtml & no-store',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_ui_routes_');
+      try {
+        const pluginDir = path.join(tmpRoot, 'plugin');
+        const sharedUiDir = path.join(pluginDir, 'shared', 'ui');
+        const webRoot = path.join(pluginDir, 'sidecars', 'demo');
+        const assetsDir = path.join(pluginDir, 'assets');
+        fs.mkdirSync(sharedUiDir, { recursive: true });
+        fs.mkdirSync(webRoot, { recursive: true });
+        fs.mkdirSync(assetsDir, { recursive: true });
+
+        fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ version: '1.2.3' }), 'utf8');
+        fs.writeFileSync(path.join(sharedUiDir, 'shared.js'), 'export const SHARED_MSG = "hello";\n', 'utf8');
+        const depPath = path.join(webRoot, 'dep.js');
+        fs.writeFileSync(depPath, 'export const VAL = "initial";\n', 'utf8');
+        fs.writeFileSync(
+          path.join(webRoot, 'app.js'),
+          "import { SHARED_MSG } from '../../shared/ui/shared.js';\nimport { VAL } from './dep.js';\nexport const OUT = SHARED_MSG + ':' + VAL;\n",
+          'utf8'
+        );
+        const cssPath = path.join(webRoot, 'styles.css');
+        fs.writeFileSync(cssPath, 'body { color: #111; }\n', 'utf8');
+        fs.writeFileSync(
+          path.join(webRoot, 'index.html'),
+          '<html><head><link rel="stylesheet" href="/styles.css"></head><body><span id="panel-version"><!--SIDECAR_VERSION--></span><script src="/app.js"></script></body></html>',
+          'utf8'
+        );
+        const logoPath = path.join(assetsDir, 'logo.svg');
+        fs.writeFileSync(logoPath, '<svg id="logo"/>', 'utf8');
+        const extraPath = path.join(webRoot, 'extra.json');
+        fs.writeFileSync(extraPath, '{"ok":true}', 'utf8');
+
+        const pageHandlers = new Map();
+        const apiHandlers = new Map();
+        const mockApp = {
+          page: (route, fn) => pageHandlers.set(route, fn),
+          api: (route, fn, method) => apiHandlers.set(`${method}:${route}`, fn),
+        };
+        class MockResponse {
+          constructor(body, init) {
+            this.body = body;
+            this.contentType = init.contentType;
+            this.headers = init.headers;
+          }
+        }
+
+        let pageCalls = 0;
+        let seenBeforeTransform = '';
+        const reg = registerClassicUiRoutes(mockApp, {
+          webRoot,
+          sharedUiDir,
+          ResponseCtor: MockResponse,
+          exposeGlobal: '__DEMO_UI__',
+          logoPath,
+          extraAssets: { '/extra.json': [extraPath, 'application/json; charset=utf-8'] },
+          onPageRequest: () => {
+            pageCalls += 1;
+          },
+          transformIndexHtml: (html) => {
+            seenBeforeTransform = html;
+            return html.replace('<script src="/app.js', '<script>window.__BOOT__=1;</script><script src="/app.js');
+          },
+          bootAssetVersion: 'bootfallback',
+        });
+
+        assert.equal(reg.panelVersion, 'v1.2.3');
+        assert.equal(reg.getAssetVersion('nonexistent.css'), 'bootfallback');
+        const cssVer1 = reg.getAssetVersion('styles.css');
+        assert.equal(cssVer1, Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36));
+
+        const res1 = pageHandlers.get('/')();
+        assert.equal(pageCalls, 1);
+        assert.deepEqual(res1.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(res1.contentType, 'text/html; charset=utf-8');
+        const hash1 = reg.bundleServer.getVersion();
+        assert.match(hash1, /^[0-9a-f]{12}$/);
+        assert.ok(seenBeforeTransform.includes(`href="/styles.css?v=${cssVer1}"`));
+        assert.ok(seenBeforeTransform.includes(`src="/app.js?v=${hash1}"`));
+        assert.ok(res1.body.includes(`<script>window.__BOOT__=1;</script><script src="/app.js?v=${hash1}"></script>`));
+        assert.ok(res1.body.includes('<span id="panel-version">v1.2.3</span>'));
+
+        const jsRes1 = apiHandlers.get('GET:/app.js')();
+        assert.deepEqual(jsRes1.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(jsRes1.contentType, 'application/javascript; charset=utf-8');
+        const ctx1 = vm.createContext({});
+        new vm.Script(jsRes1.body).runInContext(ctx1);
+        assert.equal(ctx1.__DEMO_UI__.OUT, 'hello:initial');
+
+        // Mutate dependency & CSS mtimes -> watchMtimes: true rebuilds /app.js and updates /styles.css?v=
+        fs.writeFileSync(depPath, 'export const VAL = "updated";\n', 'utf8');
+        const bumped = new Date(Date.now() + 12_000);
+        fs.utimesSync(depPath, bumped, bumped);
+        fs.utimesSync(cssPath, bumped, bumped);
+
+        const res2 = pageHandlers.get('/')();
+        const hash2 = reg.bundleServer.getVersion();
+        assert.notEqual(hash2, hash1);
+        assert.ok(res2.body.includes(`src="/app.js?v=${hash2}"`));
+        const jsRes2 = apiHandlers.get('GET:/app.js')();
+        const ctx2 = vm.createContext({});
+        new vm.Script(jsRes2.body).runInContext(ctx2);
+        assert.equal(ctx2.__DEMO_UI__.OUT, 'hello:updated');
+
+        const cssRes = apiHandlers.get('GET:/styles.css')();
+        assert.deepEqual(cssRes.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(cssRes.contentType, 'text/css; charset=utf-8');
+        assert.ok(cssRes.body.includes('color: #111'));
+
+        const logoRes = apiHandlers.get('GET:/assets/logo.svg')();
+        assert.deepEqual(logoRes.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(logoRes.contentType, 'image/svg+xml; charset=utf-8');
+        assert.equal(logoRes.body, '<svg id="logo"/>');
+
+        const extraRes = apiHandlers.get('GET:/extra.json')();
+        assert.deepEqual(extraRes.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(extraRes.contentType, 'application/json; charset=utf-8');
+        assert.equal(extraRes.body, '{"ok":true}');
+
+        // Deleted styles.css falls back to bootAssetVersion cleanly
+        fs.unlinkSync(cssPath);
+        const resFallback = pageHandlers.get('/')();
+        assert.ok(resFallback.body.includes('href="/styles.css?v=bootfallback"'));
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'elevatedClient: inspectElevatedRuntime handles missing, invalid JSON, valid/alive, dead PID, and protocol_unsupported',
+    fn: () => {
+      const tmpBrokerDir = makeTempDir('pc_inspect_rt_');
+      try {
+        const runtimePath = path.join(tmpBrokerDir, 'runtime.json');
+
+        // Missing runtime.json
+        assert.deepEqual(inspectElevatedRuntime(tmpBrokerDir), {
+          exists: false,
+          parseError: null,
+          valid: false,
+          alive: false,
+          port: 0,
+          token: '',
+          pid: 0,
+          protocolVersion: null,
+          protocolValid: false,
+          protocolSupported: false,
+          version: null,
+          runtimePath,
+        });
+
+        // Invalid JSON
+        fs.writeFileSync(runtimePath, '{corrupt', 'utf8');
+        const badJson = inspectElevatedRuntime(tmpBrokerDir);
+        assert.equal(badJson.exists, true);
+        assert.ok(typeof badJson.parseError === 'string' && badJson.parseError.length > 0);
+        assert.equal(badJson.valid, false);
+        assert.equal(badJson.alive, false);
+
+        // Valid + alive (with UTF-8 BOM & whitespace-padded version)
+        fs.writeFileSync(
+          runtimePath,
+          Buffer.concat([
+            Buffer.from([0xef, 0xbb, 0xbf]),
+            Buffer.from(
+              JSON.stringify({ port: 45100, token: 'tok-ok', pid: 4242, protocolVersion: 2, version: ' 2.0.0 ' }),
+              'utf8'
+            ),
+          ])
+        );
+        let seenPid = 0;
+        const aliveInfo = inspectElevatedRuntime(tmpBrokerDir, {
+          isPidAlive: (pid) => {
+            seenPid = pid;
+            return true;
+          },
+        });
+        assert.equal(seenPid, 4242);
+        assert.deepEqual(aliveInfo, {
+          exists: true,
+          parseError: null,
+          valid: true,
+          alive: true,
+          port: 45100,
+          token: 'tok-ok',
+          pid: 4242,
+          protocolVersion: 2,
+          protocolValid: true,
+          protocolSupported: true,
+          version: '2.0.0',
+          runtimePath,
+        });
+
+        // Dead PID
+        const deadInfo = inspectElevatedRuntime(tmpBrokerDir, { isPidAlive: () => false });
+        assert.equal(deadInfo.valid, true);
+        assert.equal(deadInfo.alive, false);
+        assert.equal(deadInfo.protocolSupported, true);
+
+        // protocol_unsupported retains version
+        fs.writeFileSync(
+          runtimePath,
+          JSON.stringify({ port: 45100, token: 'tok-old', pid: 4242, protocolVersion: 1, version: '1.9.0' }),
+          'utf8'
+        );
+        const oldProto = inspectElevatedRuntime(tmpBrokerDir, { isPidAlive: () => true });
+        assert.equal(oldProto.valid, true);
+        assert.equal(oldProto.alive, true);
+        assert.equal(oldProto.protocolVersion, 1);
+        assert.equal(oldProto.protocolValid, true);
+        assert.equal(oldProto.protocolSupported, false);
+        assert.equal(oldProto.version, '1.9.0');
+
+        fs.writeFileSync(
+          runtimePath,
+          JSON.stringify({ port: 45100, token: 'tok-new', pid: 4242, protocolVersion: 3, version: '3.0.0' }),
+          'utf8'
+        );
+        const newProto = inspectElevatedRuntime(tmpBrokerDir, { isPidAlive: () => true });
+        assert.equal(newProto.protocolVersion, 3);
+        assert.equal(newProto.protocolValid, true);
+        assert.equal(newProto.protocolSupported, false);
+        assert.equal(newProto.version, '3.0.0');
+      } finally {
+        deleteDirectorySafeSync(tmpBrokerDir);
+      }
+    },
+  },
+  {
+    name: 'fsAtomic: sync/async/JSON writers, Buffer/Uint8Array safety, retry contention & temp cleanup',
+    fn: async () => {
+      const tmpRoot = makeTempDir('pc_fs_atomic_');
+      try {
+        // 1. writeFileAtomicSync with ensureDir, string & Buffer/Uint8Array binary payloads
+        const syncTarget = path.join(tmpRoot, 'nested', 'sync', 'data.bin');
+        const rawBytes = Buffer.from([0xff, 0x00, 0xfe, 0x01, 0x41]);
+        writeFileAtomicSync(syncTarget, rawBytes, { ensureDir: true });
+        assert.deepEqual(fs.readFileSync(syncTarget), rawBytes);
+        assert.equal(fs.readdirSync(path.dirname(syncTarget)).filter((n) => n.includes('.tmp.')).length, 0);
+
+        const u8Payload = new Uint8Array([0x80, 0x81, 0x00, 0x7f]);
+        const u8Target = path.join(tmpRoot, 'u8.bin');
+        writeFileAtomicSync(u8Target, u8Payload);
+        assert.deepEqual(fs.readFileSync(u8Target), Buffer.from(u8Payload));
+
+        // 2. writeJsonAtomicSync with trailingNewline and ensureDir
+        const jsonNoNl = path.join(tmpRoot, 'json', 'no_nl.json');
+        const jsonWithNl = path.join(tmpRoot, 'json', 'with_nl.json');
+        writeJsonAtomicSync(jsonNoNl, { a: 1 }, { ensureDir: true, trailingNewline: false });
+        writeJsonAtomicSync(jsonWithNl, { a: 1 }, { ensureDir: true, trailingNewline: true, indent: 4 });
+        assert.equal(fs.readFileSync(jsonNoNl, 'utf8').endsWith('\n'), false);
+        assert.equal(fs.readFileSync(jsonWithNl, 'utf8'), '{\n    "a": 1\n}\n');
+
+        // 3. writeFileAtomicAsync: async ensureDir + retry contention on EPERM/EBUSY
+        const asyncTarget = path.join(tmpRoot, 'async_nested', 'dir', 'out.txt');
+        const origRename = fs.promises.rename;
+        let renameCalls = 0;
+        let seenTmpName = '';
+        fs.promises.rename = async (src, dst) => {
+          renameCalls += 1;
+          if (!seenTmpName) {
+            seenTmpName = path.basename(src);
+          }
+          if (renameCalls === 1) {
+            throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+          }
+          if (renameCalls === 2) {
+            throw Object.assign(new Error('perm'), { code: 'EPERM' });
+          }
+          return origRename.call(fs.promises, src, dst);
+        };
+        try {
+          await writeFileAtomicAsync(asyncTarget, 'hello-async', {
+            ensureDir: true,
+            maxAttempts: 4,
+            retryDelayMs: 5,
+          });
+        } finally {
+          fs.promises.rename = origRename;
+        }
+        assert.equal(renameCalls, 3);
+        assert.match(seenTmpName, new RegExp(`^out\\.txt\\.tmp\\.${process.pid}\\.[0-9a-f]{8}$`));
+        assert.equal(fs.readFileSync(asyncTarget, 'utf8'), 'hello-async');
+        assert.equal(fs.readdirSync(path.dirname(asyncTarget)).filter((n) => n.includes('.tmp.')).length, 0);
+
+        // 4. Temp file unlinked on rename failure (sync & async)
+        const dirAsTarget = path.join(tmpRoot, 'existing_dir');
+        fs.mkdirSync(dirAsTarget);
+        assert.throws(() => writeFileAtomicSync(dirAsTarget, 'fail'));
+        assert.equal(fs.readdirSync(tmpRoot).filter((n) => n.includes('.tmp.')).length, 0);
+
+        await assert.rejects(() =>
+          writeFileAtomicAsync(dirAsTarget, Buffer.from([1, 2, 3]), { maxAttempts: 2, retryDelayMs: 1 })
+        );
+        assert.equal(fs.readdirSync(tmpRoot).filter((n) => n.includes('.tmp.')).length, 0);
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'dataDir: hardenDataDirAcls passes exact icacls args and fails closed on errors',
+    fn: async () => {
+      const calls = [];
+      const okExec = (cmd, args, opts, cb) => {
+        calls.push({ cmd, args, opts });
+        if (cmd === 'whoami.exe') {
+          cb(null, '"MYPC\\adam","S-1-5-21-100-200-1001"\r\n', '');
+          return;
+        }
+        cb(null, 'processed 1 files', '');
+      };
+
+      await hardenDataDirAcls('C:\\TestData\\Dir', {
+        whoamiTimeoutMs: 2000,
+        icaclsTimeoutMs: 3000,
+        execFileImpl: okExec,
+      });
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].cmd, 'whoami.exe');
+      assert.deepEqual(calls[0].args, ['/user', '/fo', 'csv', '/nh']);
+      assert.equal(calls[0].opts.timeout, 2000);
+      assert.equal(calls[0].opts.windowsHide, true);
+      assert.equal(calls[1].cmd, 'icacls.exe');
+      assert.deepEqual(calls[1].args, [
+        'C:\\TestData\\Dir',
+        '/inheritance:r',
+        '/grant:r',
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+        '*S-1-5-21-100-200-1001:(OI)(CI)F',
+      ]);
+      assert.equal(calls[1].opts.timeout, 3000);
+
+      await assert.rejects(
+        () =>
+          hardenDataDirAcls('C:\\TestData\\Dir', {
+            execFileImpl: (_cmd, _args, _opts, cb) => cb(new Error('timed out'), '', 'ETIMEDOUT'),
+          }),
+        /whoami\.exe failed/
+      );
+
+      await assert.rejects(
+        () =>
+          hardenDataDirAcls('C:\\TestData\\Dir', {
+            execFileImpl: (_cmd, _args, _opts, cb) => cb(null, '"MYPC\\adam","invalid-sid"', ''),
+          }),
+        /valid Windows user SID/
+      );
+
+      await assert.rejects(
+        () =>
+          hardenDataDirAcls('C:\\TestData\\Dir', {
+            execFileImpl: (cmd, _args, _opts, cb) => {
+              if (cmd === 'whoami.exe') {
+                cb(null, '"MYPC\\adam","S-1-5-21-100-200-1001"', '');
+                return;
+              }
+              cb(new Error('access denied'), '', 'Access is denied');
+            },
+          }),
+        /icacls\.exe ACL hardening failed/
+      );
+    },
+  },
+  {
+    name: 'classicUiBundle: createClassicUiBundleServer reuses mtimes from buildClassicUiBundle without re-stat',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_bundle_mtime_reuse_');
+      try {
+        const depPath = path.join(tmpRoot, 'dep.js');
+        const entryPath = path.join(tmpRoot, 'app.js');
+        fs.writeFileSync(depPath, 'export const X = 1;\n', 'utf8');
+        fs.writeFileSync(entryPath, "import { X } from './dep.js';\nexport const Y = X + 1;\n", 'utf8');
+
+        const built = buildClassicUiBundle({ entryPath, allowedRoots: [tmpRoot] });
+        assert.ok(built.fileMtimes instanceof Map);
+        assert.equal(built.fileMtimes.size, 2);
+
+        const realEntry = fs.realpathSync(entryPath);
+        const realDep = fs.realpathSync(depPath);
+        const origStatSync = fs.statSync;
+        const statCalls = [];
+        let srv;
+        fs.statSync = (p, ...rest) => {
+          statCalls.push(path.resolve(String(p)));
+          return origStatSync.call(fs, p, ...rest);
+        };
+        try {
+          srv = createClassicUiBundleServer({
+            entryPath,
+            allowedRoots: [tmpRoot],
+            watchMtimes: true,
+          });
+        } finally {
+          fs.statSync = origStatSync;
+        }
+
+        // Only buildClassicUiBundle's single stat per module during server construction; zero duplicate recordMtimes stats
+        assert.equal(statCalls.filter((p) => p === realEntry).length, 1);
+        assert.equal(statCalls.filter((p) => p === realDep).length, 1);
+        assert.equal(srv.getVersion(), built.hash);
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
       }
     },
   },

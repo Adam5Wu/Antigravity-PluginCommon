@@ -220,7 +220,7 @@ try {
         foreach ($k in $envKeys) {
             $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
         }
-        $origAtomicWriteFn = ${function:Write-AgyTestAtomicUtf8NoBom}
+        $origAtomicWriteFn = ${function:Write-FileAtomicUtf8}
         $drive = ''
         try {
             $drive = New-MockSubstDrive -TargetDir $substBack
@@ -292,9 +292,13 @@ try {
             $script:InjectedPending = $false
             $script:TargetCfgPath = $cfgPath
             $script:SavedAtomicFn = $origAtomicWriteFn
-            Set-Item -Path 'Function:\Write-AgyTestAtomicUtf8NoBom' -Value {
-                param([string]$Path, [string]$Content)
-                & $script:SavedAtomicFn -Path $Path -Content $Content
+            Set-Item -Path 'Function:\Write-FileAtomicUtf8' -Value {
+                param(
+                    [Parameter(Mandatory = $true)][string]$Path,
+                    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content,
+                    [switch]$EnsureParentDir
+                )
+                & $script:SavedAtomicFn -Path $Path -Content $Content -EnsureParentDir:$EnsureParentDir
                 if (-not $script:InjectedPending) {
                     $script:InjectedPending = $true
                     $mutJson = (@{
@@ -315,7 +319,7 @@ try {
             Assert-Equal $env:TEMP $origMockTemp 'TEMP remains original after publish-then-check abort'
         }
         finally {
-            Set-Item -Path 'Function:\Write-AgyTestAtomicUtf8NoBom' -Value $origAtomicWriteFn
+            Set-Item -Path 'Function:\Write-FileAtomicUtf8' -Value $origAtomicWriteFn
             foreach ($k in $envKeys) {
                 if ($null -eq $savedEnv[$k]) {
                     [System.Environment]::SetEnvironmentVariable($k, $null, 'Process')
@@ -438,8 +442,8 @@ try {
         [System.IO.Directory]::SetLastWriteTimeUtc($liveRun, $oldStamp)
         [System.IO.Directory]::SetLastWriteTimeUtc($orphanRecent, [DateTime]::UtcNow)
 
-        Initialize-AgyTestNativeProcType
-        $selfInfo = [AgyTestNativeProc]::QueryProcess([int]$PID)
+        $selfInfo = Get-AgyProcessLiveness -ProcessId ([int]$PID)
+        Assert-True ($null -ne ([System.Management.Automation.PSTypeName]'AgyNativeProc').Type) 'AgyNativeProc type loaded'
         $selfFt = [string]$selfInfo.StartFileTimeUtc
 
         $deadLockPath = Join-Path $locksDir '999999-133000000000000000-test-deadbeef.json'
@@ -654,6 +658,123 @@ try {
             }
             Remove-MockSubstDrive -DriveLetter $drive
         }
+    }
+
+    Register-TestCase 'TestRamScratch: Send-AgyCrbIpcNotify, Send-AgyTestIpcNotify wrapper & Resolve-AgyTestLowSpaceWarnPct DefaultPct' {
+        # 1. Resolve-AgyTestLowSpaceWarnPct -DefaultPct clamping & fallback
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null) 10 'DefaultPct defaults to 10'
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null -DefaultPct 15) 15 'Custom DefaultPct 15 respected'
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null -DefaultPct 2) 5 'DefaultPct clamped to min 5'
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null -DefaultPct 35) 20 'DefaultPct clamped to max 20'
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig ([pscustomobject]@{ lowSpaceWarnPct = 12 }) -DefaultPct 15) 12 'Valid config overrides DefaultPct'
+        Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig ([pscustomobject]@{ lowSpaceWarnPct = 99 }) -DefaultPct 14) 14 'Out-of-range config falls back to DefaultPct'
+
+        $missingCfg = Join-Path $tempRoot 'missing_pct_cfg.json'
+        Assert-Equal (Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $missingCfg -DefaultPct 16) 16 'Read-AgyTestLowSpaceWarnPctFromConfigFile forwards DefaultPct'
+
+        # 2. Send-AgyCrbIpcNotify fail-closed paths & live HTTP delivery
+        $ipcDir = Join-Path $tempRoot 'ipc_notify'
+        [void][System.IO.Directory]::CreateDirectory($ipcDir)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+        # Missing runtime.json -> $false
+        Assert-True (-not (Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'custom-ev')) 'Missing runtime.json returns false'
+
+        # Dead PID -> $false
+        $rtPath = Join-Path $ipcDir 'runtime.json'
+        [System.IO.File]::WriteAllText($rtPath, '{"port":54321,"token":"tok-1","pid":999999}', $utf8NoBom)
+        Assert-True (-not (Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'custom-ev')) 'Dead PID returns false'
+
+        $invokeSingleHttpCapture = {
+            param([scriptblock]$Action)
+            $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $psServer = [System.Management.Automation.PowerShell]::Create()
+            try {
+                $null = $psServer.AddScript({
+                    param($TcpListener)
+                    $client = $TcpListener.AcceptTcpClient()
+                    try {
+                        $stream = $client.GetStream()
+                        $stream.ReadTimeout = 5000
+                        $buf = New-Object byte[] 4096
+                        $sb = New-Object System.Text.StringBuilder
+                        $headerEnd = -1
+                        while ($headerEnd -lt 0) {
+                            $n = $stream.Read($buf, 0, $buf.Length)
+                            if ($n -le 0) { break }
+                            [void]$sb.Append([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
+                            $headerEnd = $sb.ToString().IndexOf("`r`n`r`n", [System.StringComparison]::Ordinal)
+                        }
+                        $rawReq = $sb.ToString()
+                        $body = ''
+                        if ($headerEnd -ge 0) {
+                            $headersPart = $rawReq.Substring(0, $headerEnd)
+                            $bodyPart = $rawReq.Substring($headerEnd + 4)
+                            $contentLen = 0
+                            if ($headersPart -match '(?im)^Content-Length:\s*(\d+)\s*$') {
+                                $contentLen = [int]$Matches[1]
+                            }
+                            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyPart)
+                            if ($bodyBytes.Length -lt $contentLen) {
+                                $ms = New-Object System.IO.MemoryStream
+                                $ms.Write($bodyBytes, 0, $bodyBytes.Length)
+                                while ($ms.Length -lt $contentLen) {
+                                    $n = $stream.Read($buf, 0, $buf.Length)
+                                    if ($n -le 0) { break }
+                                    $ms.Write($buf, 0, $n)
+                                }
+                                $body = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+                                $ms.Dispose()
+                            }
+                            else {
+                                $body = $bodyPart
+                            }
+                        }
+                        $respBytes = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
+                        $stream.Write($respBytes, 0, $respBytes.Length)
+                        $stream.Flush()
+                        return [pscustomobject]@{ Raw = $rawReq; Body = $body }
+                    }
+                    finally {
+                        $client.Close()
+                    }
+                }).AddArgument($listener)
+                $asyncHandle = $psServer.BeginInvoke()
+                $actionResult = & $Action $port
+                $serverOut = $psServer.EndInvoke($asyncHandle) | Select-Object -First 1
+                return [pscustomobject]@{ Result = $actionResult; Request = $serverOut }
+            }
+            finally {
+                try { $listener.Stop() } catch {}
+                $psServer.Dispose()
+            }
+        }
+
+        $customRes = & $invokeSingleHttpCapture {
+            param([int]$Port)
+            [System.IO.File]::WriteAllText($rtPath, (@{ port = $Port; token = 'tok-crb'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
+            Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'build-lock-change' -Payload @{ project = 'demo'; active = $true; event = 'ignored-override' } -TimeoutMs 3000
+        }
+        Assert-True $customRes.Result 'Send-AgyCrbIpcNotify returns true on HTTP 200'
+        Assert-True ($customRes.Request.Raw -match 'POST /ipc/notify ') 'Targets POST /ipc/notify'
+        Assert-True ($customRes.Request.Raw -match 'Authorization:\s*Bearer tok-crb') 'Sends bearer token'
+        $customPayload = $customRes.Request.Body | ConvertFrom-Json
+        Assert-Equal $customPayload.event 'build-lock-change' 'Custom EventName preserved over Payload.event'
+        Assert-Equal $customPayload.project 'demo' 'Custom payload project preserved'
+        Assert-Equal ([bool]$customPayload.active) $true 'Custom payload boolean preserved'
+
+        $wrapRes = & $invokeSingleHttpCapture {
+            param([int]$Port)
+            [System.IO.File]::WriteAllText($rtPath, (@{ port = $Port; token = 'tok-wrap'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
+            Send-AgyTestIpcNotify -DataDir $ipcDir -Project 'UnitProj' -State 'idle' -TimeoutMs 3000
+        }
+        Assert-True $wrapRes.Result 'Send-AgyTestIpcNotify wrapper returns true on HTTP 200'
+        $wrapPayload = $wrapRes.Request.Body | ConvertFrom-Json
+        Assert-Equal $wrapPayload.event 'test-lock-change' 'Wrapper uses test-lock-change event'
+        Assert-Equal $wrapPayload.project 'UnitProj' 'Wrapper forwards project'
+        Assert-Equal $wrapPayload.state 'idle' 'Wrapper forwards state'
     }
 
     Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommonScratch' -InvokeCase {

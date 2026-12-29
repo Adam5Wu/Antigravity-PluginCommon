@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -137,4 +138,67 @@ export function sanitizeCrbUserKey(username, userSid = '') {
   const rid = sidMatch ? sidMatch[1] : '0';
 
   return `${safeUser}_${rid}`;
+}
+
+let cachedUserSid = null;
+
+function resolveUserSidStrict(execFileImpl, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFileImpl(
+      'whoami.exe',
+      ['/user', '/fo', 'csv', '/nh'],
+      { timeout: timeoutMs, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`whoami.exe failed: ${String(stderr || err.message || err).trim()}`));
+          return;
+        }
+        const match = String(stdout || '').match(/"(S-1-[0-9-]+)"/);
+        if (!match) {
+          reject(new Error('whoami.exe did not return a valid Windows user SID.'));
+          return;
+        }
+        resolve(match[1]);
+      }
+    );
+  });
+}
+
+// Fail-closed ACL hardening: throws if whoami.exe or icacls.exe fails or exits non-zero.
+export async function hardenDataDirAcls(
+  dirPath,
+  { whoamiTimeoutMs = 10000, icaclsTimeoutMs = 15000, execFileImpl = execFile } = {}
+) {
+  const sid =
+    execFileImpl === execFile && cachedUserSid
+      ? cachedUserSid
+      : await resolveUserSidStrict(execFileImpl, whoamiTimeoutMs);
+  if (execFileImpl === execFile && sid) {
+    cachedUserSid = sid;
+  }
+  await new Promise((resolve, reject) => {
+    execFileImpl(
+      'icacls.exe',
+      [
+        dirPath,
+        '/inheritance:r',
+        '/grant:r',
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+        `*${sid}:(OI)(CI)F`,
+      ],
+      { timeout: icaclsTimeoutMs, windowsHide: true },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(
+            new Error(
+              `icacls.exe ACL hardening failed for '${dirPath}': ${String(stderr || err.message || err).trim()}`
+            )
+          );
+          return;
+        }
+        resolve();
+      }
+    );
+  });
 }

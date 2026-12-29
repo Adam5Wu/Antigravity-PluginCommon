@@ -1555,9 +1555,10 @@ export function buildClassicUiBundle({
 
   const hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex').slice(0, 12);
   const files = orderedModules.map((mod) => mod.filePath);
+  const fileMtimes = new Map(orderedModules.map((mod) => [mod.filePath, mod.mtimeMs]));
   const maxMtimeMs = orderedModules.reduce((maxVal, mod) => Math.max(maxVal, mod.mtimeMs), 0);
 
-  return { code, hash, files, maxMtimeMs };
+  return { code, hash, files, fileMtimes, maxMtimeMs };
 }
 
 export function createClassicUiBundleServer({
@@ -1579,6 +1580,10 @@ export function createClassicUiBundleServer({
   let mtimesByFile = new Map();
 
   const recordMtimes = (bundle) => {
+    if (bundle.fileMtimes instanceof Map) {
+      mtimesByFile = bundle.fileMtimes;
+      return;
+    }
     const next = new Map();
     for (const file of bundle.files) {
       next.set(file, fs.statSync(file).mtimeMs);

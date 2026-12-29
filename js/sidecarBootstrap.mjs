@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createClassicUiBundleServer } from './classicUiBundle.mjs';
 import { getAntigravityAppDataDir } from './dataDir.mjs';
 
 const SIDECAR_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/;
@@ -17,7 +18,7 @@ function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
 }
 
-function readSemverFromManifest(filePath) {
+function readSemverFromManifest(filePath, prefix = 'v') {
   try {
     if (!fs.existsSync(filePath)) {
       return '';
@@ -32,13 +33,14 @@ function readSemverFromManifest(filePath) {
     if (!SIDECAR_SEMVER_RE.test(normalized)) {
       return '';
     }
-    return `v${normalized}`;
+    const safePrefix = prefix == null ? 'v' : String(prefix);
+    return `${safePrefix}${normalized}`;
   } catch {
     return '';
   }
 }
 
-export function readSidecarVersion(webRoot) {
+export function readSidecarVersion(webRoot, { prefix = 'v' } = {}) {
   if (!webRoot || typeof webRoot !== 'string') {
     return '';
   }
@@ -48,7 +50,7 @@ export function readSidecarVersion(webRoot) {
     path.resolve(resolvedRoot, '..', '..', 'plugin.json'),
   ];
   for (const candidate of candidates) {
-    const version = readSemverFromManifest(candidate);
+    const version = readSemverFromManifest(candidate, prefix);
     if (version) {
       return version;
     }
@@ -266,20 +268,168 @@ export function createSidecarApp({
         return stopPromise;
       };
 
-      detachSignals = registerShutdownHandlers((sig) => stop(sig), { logger });
-
-      if (typeof onStart === 'function') {
-        await onStart(app, options);
+      if (options?.registerSignalHandlers !== false) {
+        detachSignals = registerShutdownHandlers((sig) => stop(sig), { logger });
       }
+
+      let onStartCalled = false;
+      let appStarted = false;
       let server = null;
-      if (typeof app?.run === 'function' && options.autoRun !== false) {
-        server = await app.run();
-        if (typeof onServer === 'function') {
-          await onServer(server, app, options);
+      try {
+        if (typeof onStart === 'function') {
+          onStartCalled = true;
+          await onStart(app, options);
         }
+        if (typeof app?.run === 'function' && options.autoRun !== false) {
+          appStarted = true;
+          server = await app.run();
+          if (typeof onServer === 'function') {
+            await onServer(server, app, options);
+          }
+        }
+      } catch (err) {
+        stopped = true;
+        try {
+          detachSignals();
+        } catch {}
+        if (onStartCalled) {
+          for (const hook of [onShutdown, cleanup]) {
+            if (typeof hook === 'function') {
+              try {
+                await hook(app, 'start-error');
+              } catch (hookErr) {
+                logger?.error?.('[sidecarBootstrap] Cleanup hook failed:', hookErr?.message || hookErr);
+              }
+            }
+          }
+        }
+        if (appStarted) {
+          try {
+            if (typeof app?.stop === 'function') {
+              await app.stop();
+            } else if (typeof app?.close === 'function') {
+              await app.close();
+            }
+          } catch (stopErr) {
+            logger?.error?.('[sidecarBootstrap] App stop failed after startup error:', stopErr?.message || stopErr);
+          }
+        }
+        throw err;
       }
 
       return { app, server, stop };
     },
   };
+}
+
+export function registerClassicUiRoutes(
+  app,
+  {
+    webRoot,
+    sharedUiDir = path.resolve(webRoot, '..', '..', 'shared', 'ui'),
+    ResponseCtor,
+    exposeGlobal = null,
+    logoPath = null,
+    extraAssets = null,
+    transformIndexHtml = null,
+    onPageRequest = null,
+    bootAssetVersion = Date.now().toString(36),
+  } = {}
+) {
+  if (!app || typeof app.page !== 'function' || typeof app.api !== 'function') {
+    throw new TypeError('registerClassicUiRoutes requires an app with page() and api() methods.');
+  }
+  if (!webRoot || typeof webRoot !== 'string') {
+    throw new TypeError('registerClassicUiRoutes requires a valid webRoot path.');
+  }
+  if (typeof ResponseCtor !== 'function') {
+    throw new TypeError('registerClassicUiRoutes requires a ResponseCtor constructor.');
+  }
+
+  const bundleServer = createClassicUiBundleServer({
+    entryPath: path.join(webRoot, 'app.js'),
+    allowedRoots: [webRoot, sharedUiDir],
+    ...(exposeGlobal ? { exposeGlobal } : {}),
+    watchMtimes: true,
+  });
+  const panelVersion = readSidecarVersion(webRoot);
+  const noStore = { 'Cache-Control': 'no-store' };
+
+  function getAssetVersion(filename) {
+    try {
+      return Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
+    } catch {
+      return bootAssetVersion;
+    }
+  }
+
+  app.page('/', () => {
+    if (typeof onPageRequest === 'function') {
+      onPageRequest();
+    }
+    const html = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+    let rendered = html
+      .replace('href="/styles.css"', () => `href="/styles.css?v=${getAssetVersion('styles.css')}"`)
+      .replace('src="/app.js"', () => `src="/app.js?v=${bundleServer.getVersion()}"`);
+    if (typeof transformIndexHtml === 'function') {
+      rendered = transformIndexHtml(rendered);
+    }
+    rendered = injectSidecarVersion(rendered, panelVersion);
+    return new ResponseCtor(rendered, {
+      contentType: 'text/html; charset=utf-8',
+      headers: noStore,
+    });
+  });
+
+  app.api(
+    '/app.js',
+    () =>
+      new ResponseCtor(bundleServer.getBundle().code, {
+        contentType: 'application/javascript; charset=utf-8',
+        headers: noStore,
+      }),
+    'GET'
+  );
+
+  app.api(
+    '/styles.css',
+    () =>
+      new ResponseCtor(fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8'), {
+        contentType: 'text/css; charset=utf-8',
+        headers: noStore,
+      }),
+    'GET'
+  );
+
+  if (logoPath) {
+    app.api(
+      '/assets/logo.svg',
+      () =>
+        new ResponseCtor(fs.readFileSync(logoPath, 'utf8'), {
+          contentType: 'image/svg+xml; charset=utf-8',
+          headers: noStore,
+        }),
+      'GET'
+    );
+  }
+
+  if (extraAssets) {
+    const entries =
+      extraAssets instanceof Map || Array.isArray(extraAssets)
+        ? extraAssets
+        : Object.entries(extraAssets);
+    for (const [route, [filePath, contentType]] of entries) {
+      app.api(
+        route,
+        () =>
+          new ResponseCtor(fs.readFileSync(filePath, 'utf8'), {
+            contentType,
+            headers: noStore,
+          }),
+        'GET'
+      );
+    }
+  }
+
+  return { bundleServer, panelVersion, getAssetVersion };
 }

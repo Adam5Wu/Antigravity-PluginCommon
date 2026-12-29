@@ -149,9 +149,134 @@ namespace AntigravityPluginCommon
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool FindClose(IntPtr hFindFile);
 
+        private static string CollapseInternalBackslashes(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return string.Empty;
+            }
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(value.Length);
+            bool prevSlash = false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch == '\\')
+                {
+                    if (!prevSlash)
+                    {
+                        sb.Append(ch);
+                        prevSlash = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(ch);
+                    prevSlash = false;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static void ValidateNoDotSegments(string relativeSubPath, string originalPath)
+        {
+            if (string.IsNullOrEmpty(relativeSubPath))
+            {
+                return;
+            }
+            string[] parts = relativeSubPath.Split('\\');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string seg = parts[i];
+                if (seg == "." || seg == "..")
+                {
+                    throw new ArgumentException("Relative '.' and '..' path segments are not allowed: '" + originalPath + "'.", "path");
+                }
+            }
+        }
+
         private static string ToExtendedPath(string path)
         {
-            string full = Path.GetFullPath(path);
+            string trimmed = path.Trim();
+            string norm = trimmed.Replace('/', '\\');
+
+            if (norm == @"\\." || norm.StartsWith(@"\\.\"))
+            {
+                throw new ArgumentException("Device namespace paths are not supported: '" + path + "'.", "path");
+            }
+
+            if (norm.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = CollapseInternalBackslashes(norm.Substring(8)).TrimEnd('\\');
+                string[] parts = rest.Split('\\');
+                if (parts.Length < 2 || string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1]))
+                {
+                    throw new ArgumentException("Invalid extended UNC path: '" + path + "'.", "path");
+                }
+                ValidateNoDotSegments(rest, path);
+                return @"\\?\UNC\" + rest;
+            }
+
+            if (norm.StartsWith(@"\\?\"))
+            {
+                string rest = CollapseInternalBackslashes(norm.Substring(4));
+                if (rest.Length < 3 || !char.IsLetter(rest[0]) || rest[1] != ':' || rest[2] != '\\')
+                {
+                    throw new ArgumentException("Invalid extended drive path: '" + path + "'.", "path");
+                }
+                if (rest.Length > 3)
+                {
+                    rest = rest.TrimEnd('\\');
+                }
+                ValidateNoDotSegments(rest.Length > 3 ? rest.Substring(3) : string.Empty, path);
+                return @"\\?\" + rest;
+            }
+
+            if (norm.StartsWith(@"\\"))
+            {
+                string rest = CollapseInternalBackslashes(norm.Substring(2)).TrimEnd('\\');
+                string[] parts = rest.Split('\\');
+                if (parts.Length < 2 || string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1]))
+                {
+                    throw new ArgumentException("Invalid UNC path: '" + path + "'.", "path");
+                }
+                ValidateNoDotSegments(rest, path);
+                if (norm.Length >= 248)
+                {
+                    return @"\\?\UNC\" + rest;
+                }
+                string fullUnc = Path.GetFullPath(@"\\" + rest);
+                if (fullUnc.Length > 3)
+                {
+                    fullUnc = fullUnc.TrimEnd('\\', '/');
+                }
+                return fullUnc.StartsWith(@"\\") ? @"\\?\UNC\" + fullUnc.Substring(2) : @"\\?\" + fullUnc;
+            }
+
+            string collapsed = CollapseInternalBackslashes(norm);
+            if (collapsed.Length > 3)
+            {
+                collapsed = collapsed.TrimEnd('\\');
+            }
+            bool isDriveRooted = collapsed.Length >= 3 && char.IsLetter(collapsed[0]) && collapsed[1] == ':' && collapsed[2] == '\\';
+            if (isDriveRooted)
+            {
+                ValidateNoDotSegments(collapsed.Length > 3 ? collapsed.Substring(3) : string.Empty, path);
+            }
+            else
+            {
+                ValidateNoDotSegments(collapsed, path);
+                if (norm.Length >= 248)
+                {
+                    throw new ArgumentException("Relative paths of 248 characters or more are not supported: '" + path + "'.", "path");
+                }
+            }
+
+            if (norm.Length >= 248)
+            {
+                return @"\\?\" + collapsed;
+            }
+
+            string full = Path.GetFullPath(trimmed);
             if (full.Length > 3)
             {
                 full = full.TrimEnd('\\', '/');
@@ -238,14 +363,8 @@ namespace AntigravityPluginCommon
             }
         }
 
-        public static void DeleteReparseSafe(string path, int retries, int retryDelayMs)
+        private static void DeleteExtendedWithRetries(string extPath, string displayPath, int retries, int retryDelayMs)
         {
-            if (string.IsNullOrWhiteSpace(path))
-            {
-                throw new ArgumentException("Path must not be empty.", "path");
-            }
-
-            string extPath = ToExtendedPath(path);
             Exception lastEx = null;
             int attempts = Math.Max(1, retries);
 
@@ -253,7 +372,7 @@ namespace AntigravityPluginCommon
             {
                 try
                 {
-                    DeleteRecursiveInternal(extPath, path);
+                    DeleteRecursiveInternal(extPath, displayPath);
                     return;
                 }
                 catch (Win32Exception ex)
@@ -273,6 +392,17 @@ namespace AntigravityPluginCommon
             {
                 throw lastEx;
             }
+        }
+
+        public static void DeleteReparseSafe(string path, int retries, int retryDelayMs)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("Path must not be empty.", "path");
+            }
+
+            string extPath = ToExtendedPath(path);
+            DeleteExtendedWithRetries(extPath, path, retries, retryDelayMs);
         }
 
         public static void ClearDirectoryContentsReparseSafe(string path, string[] excludeNames, int retries, int retryDelayMs)
@@ -358,8 +488,9 @@ namespace AntigravityPluginCommon
                         continue;
                     }
 
-                    string childDisplay = displayDirPath.TrimEnd('\\') + @"\" + name;
-                    DeleteReparseSafe(childDisplay, retries, retryDelayMs);
+                    string childExt = extDirPath.EndsWith(@"\") ? extDirPath + name : extDirPath + @"\" + name;
+                    string childDisplay = displayDirPath.EndsWith(@"\") ? displayDirPath + name : displayDirPath + @"\" + name;
+                    DeleteExtendedWithRetries(childExt, childDisplay, retries, retryDelayMs);
                 } while (FindNextFileW(findHandle, out findData));
 
                 int nextErr = Marshal.GetLastWin32Error();
@@ -445,16 +576,91 @@ function Assert-SafeDeleteTargetPath {
     }
 
     $trimmed = $Path.Trim()
-    $norm = ($trimmed -replace '/', '\').TrimEnd('\')
-    $withoutDevice = $norm -replace '^\\\\[?.]\\(?:UNC\\)?', ''
-    if ([string]::IsNullOrWhiteSpace($withoutDevice) -or $withoutDevice -match '^\.{1,2}$') {
-        throw "Refusing to delete unsafe path '$Path'."
+    $norm = $trimmed -replace '/', '\'
+
+    if ($norm -eq '\\.' -or $norm.StartsWith('\\.\')) {
+        throw "Refusing to delete device namespace path '$Path'."
     }
-    if ($withoutDevice -match '^[A-Za-z]:$' -or $norm -match '^\\\\[^\\]+(?:\\[^\\]+)?$') {
-        throw "Refusing to delete drive root or UNC share root '$Path'."
-    }
+
     if ($norm -match '^\\\\[?.](?:\\UNC)?$' -or $norm -match '^\\\\[?.]\\Volume\{[^}]+\}$') {
         throw "Refusing to delete device or volume root '$Path'."
+    }
+
+    $isExtended = $false
+    $isExtendedUnc = $false
+    if ($norm -match '^(?i)\\\\\?\\UNC\\(.*)$') {
+        $isExtended = $true
+        $isExtendedUnc = $true
+        $rest = [regex]::Replace($Matches[1], '\\+', '\').TrimEnd('\')
+        $norm = "\\?\UNC\$rest"
+    }
+    elseif ($norm -match '^\\\\\?\\(.*)$') {
+        $isExtended = $true
+        $rest = [regex]::Replace($Matches[1], '\\+', '\')
+        if ($rest.Length -gt 3) {
+            $rest = $rest.TrimEnd('\')
+        }
+        $norm = "\\?\$rest"
+    }
+    elseif ($norm -match '^\\\\(.*)$') {
+        $rest = [regex]::Replace($Matches[1], '\\+', '\').TrimEnd('\')
+        $norm = "\\$rest"
+    }
+    else {
+        $collapsed = [regex]::Replace($norm, '\\+', '\')
+        if ($collapsed.Length -gt 3 -or ($collapsed.Length -eq 3 -and $collapsed -notmatch '^[A-Za-z]:\\$')) {
+            $collapsed = $collapsed.TrimEnd('\')
+        }
+        $norm = $collapsed
+    }
+
+    if ($norm -match '^(?i)\\\\\?\\UNC\\[^\\]+(?:\\[^\\]+)?$' -or $norm -match '^\\\\[^\\]+(?:\\[^\\]+)?$') {
+        throw "Refusing to delete drive root or UNC share root '$Path'."
+    }
+
+    $withoutDevice = if ($isExtendedUnc) {
+        $norm.Substring(8)
+    }
+    elseif ($isExtended) {
+        $norm.Substring(4)
+    }
+    elseif ($norm.StartsWith('\\')) {
+        $norm.Substring(2)
+    }
+    else {
+        $norm
+    }
+
+    if ([string]::IsNullOrWhiteSpace($withoutDevice)) {
+        throw "Refusing to delete unsafe path '$Path'."
+    }
+    if ($withoutDevice -match '^[A-Za-z]:\\?$') {
+        throw "Refusing to delete drive root or UNC share root '$Path'."
+    }
+
+    foreach ($seg in ($withoutDevice.TrimEnd('\') -split '\\')) {
+        if ($seg -eq '.' -or $seg -eq '..') {
+            throw "Refusing to delete unsafe path '$Path'."
+        }
+    }
+
+    if ($isExtended) {
+        if ($isExtendedUnc) {
+            if ($norm -notmatch '^(?i)\\\\\?\\UNC\\[^\\]+\\[^\\]+\\.+$') {
+                throw "Refusing to delete unsafe extended UNC path '$Path'."
+            }
+        }
+        elseif ($norm -notmatch '^\\\\\?\\[A-Za-z]:\\.+$') {
+            throw "Refusing to delete unsafe extended path '$Path'."
+        }
+        return
+    }
+
+    if ($norm.Length -ge 248) {
+        if ($norm -notmatch '^(?:[A-Za-z]:\\.+$|\\\\[^\\]+\\[^\\]+\\.+$)') {
+            throw "Refusing to delete non-rooted long path '$Path'."
+        }
+        return
     }
 
     $full = [System.IO.Path]::GetFullPath($trimmed)

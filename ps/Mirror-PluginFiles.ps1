@@ -14,6 +14,11 @@ Set-StrictMode -Version Latest
 
 . (Join-Path $PSScriptRoot 'SafeDelete.ps1')
 
+$script:FileAtomicPath = Join-Path $PSScriptRoot 'FileAtomic.ps1'
+if ((-not (Get-Command 'Write-FileAtomicUtf8' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:FileAtomicPath)) {
+    . $script:FileAtomicPath
+}
+
 $script:AlwaysPruneCacheDirNames = @('__pycache__', '.pytest_cache', '.ruff_cache')
 $script:AlwaysPruneCachePatterns = @('*.pyc', '*.pyo')
 
@@ -507,6 +512,25 @@ function Sync-PluginBundleFiles {
     }
 
     $prunedCount = 0
+    foreach ($optRel in $optionalSet) {
+        if ($expectedAll.Contains($optRel)) {
+            continue
+        }
+        $optDst = Join-Path $normDest $optRel
+        if (-not (Test-Path -LiteralPath $optDst)) {
+            continue
+        }
+        $optAttrs = [System.IO.File]::GetAttributes($optDst)
+        if ((($optAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) -or
+            (($optAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            Remove-DirectoryReparseSafe -Path $optDst
+        }
+        else {
+            [System.IO.File]::Delete($optDst)
+        }
+        $prunedCount++
+    }
+
     foreach ($pruneRelRaw in @($PruneDirs)) {
         if ([string]::IsNullOrWhiteSpace($pruneRelRaw)) { continue }
         $pruneRel = ($pruneRelRaw -replace '/', '\').Trim('\')
@@ -637,28 +661,7 @@ function Write-TextAtomicUtf8NoBom {
         [string]$Content
     )
 
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $parentDir = [System.IO.Path]::GetDirectoryName($fullPath)
-    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not [System.IO.Directory]::Exists($parentDir)) {
-        [void][System.IO.Directory]::CreateDirectory($parentDir)
-    }
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tmpPath = "$fullPath.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
-    try {
-        [System.IO.File]::WriteAllText($tmpPath, $Content, $utf8NoBom)
-        if ([System.IO.File]::Exists($fullPath)) {
-            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-        }
-        else {
-            [System.IO.File]::Move($tmpPath, $fullPath)
-        }
-    }
-    finally {
-        if ([System.IO.File]::Exists($tmpPath)) {
-            try { [System.IO.File]::Delete($tmpPath) } catch {}
-        }
-    }
+    Write-FileAtomicUtf8 -Path $Path -Content $Content -EnsureParentDir
 }
 
 function Write-RegisteredSidecarManifest {
