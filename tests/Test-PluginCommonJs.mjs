@@ -2090,18 +2090,21 @@ const jsUnitCases = [
         assert.ok(built.fileMtimes instanceof Map);
         assert.equal(built.fileMtimes.size, 2);
 
-        const realEntry = fs.realpathSync(entryPath);
-        const realDep = fs.realpathSync(depPath);
+        const realpathNative = fs.realpathSync.native || fs.realpathSync;
+        const normalizeStatPath = (p) =>
+          process.platform === 'win32' ? path.resolve(String(p)).toLowerCase() : path.resolve(String(p));
+        const realEntry = normalizeStatPath(realpathNative(entryPath));
+        const realDep = normalizeStatPath(realpathNative(depPath));
         const origStatSync = fs.statSync;
         const statCalls = [];
         let srv;
         fs.statSync = (p, ...rest) => {
-          statCalls.push(path.resolve(String(p)));
+          statCalls.push(normalizeStatPath(p));
           return origStatSync.call(fs, p, ...rest);
         };
         try {
           srv = createClassicUiBundleServer({
-            entryPath,
+            entryPath: process.platform === 'win32' ? entryPath.toUpperCase() : entryPath,
             allowedRoots: [tmpRoot],
             watchMtimes: true,
           });
