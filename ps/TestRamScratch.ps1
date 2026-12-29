@@ -361,6 +361,68 @@ function Resolve-AgyTestCrbDataDir {
     return (Join-Path $appDataRoot 'sidecar_data\cached-ram-build\manager\data')
 }
 
+function Resolve-AgyTestLowSpaceWarnPct {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$BuildConfig
+    )
+
+    $rawPct = Get-AgyTestJsonPropertyValue $BuildConfig 'lowSpaceWarnPct' $null
+    if ($null -ne $rawPct -and ($rawPct -is [ValueType]) -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
+        try {
+            $dblVal = [double]$rawPct
+            if (-not [double]::IsNaN($dblVal) -and -not [double]::IsInfinity($dblVal) -and $dblVal -ge 5 -and $dblVal -le 20) {
+                $intVal = [int]$dblVal
+                if ([double]$intVal -eq $dblVal) {
+                    return $intVal
+                }
+            }
+        }
+        catch {}
+    }
+    return 10
+}
+
+function Read-AgyTestLowSpaceWarnPctFromConfigFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigPath,
+        [Parameter(Mandatory = $false)][int]$DefaultPct = 10
+    )
+
+    $fallback = [Math]::Min(20, [Math]::Max(5, $DefaultPct))
+    if (-not [System.IO.File]::Exists($ConfigPath)) {
+        return $fallback
+    }
+    try {
+        $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, $utf8Strict)
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return $fallback
+        }
+        $cfg = $raw | ConvertFrom-Json
+        if ($null -eq $cfg) {
+            return $fallback
+        }
+        $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+        if ($null -eq $bld) {
+            return $fallback
+        }
+        $rawPct = Get-AgyTestJsonPropertyValue $bld 'lowSpaceWarnPct' $null
+        if ($null -ne $rawPct -and ($rawPct -is [ValueType]) -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
+            $dblVal = [double]$rawPct
+            if (-not [double]::IsNaN($dblVal) -and -not [double]::IsInfinity($dblVal) -and $dblVal -ge 5 -and $dblVal -le 20) {
+                $intVal = [int]$dblVal
+                if ([double]$intVal -eq $dblVal) {
+                    return $intVal
+                }
+            }
+        }
+    }
+    catch {}
+    return $fallback
+}
+
 function Resolve-AgyTestActiveRamRootFromConfig {
     [CmdletBinding()]
     param(
@@ -412,10 +474,12 @@ function Resolve-AgyTestActiveRamRootFromConfig {
     $sub = Resolve-AgyTestSafeRootSubfolder -RootSubfolder ([string]$rawSub)
     $driveRoot = "${driveUpper}:\"
     $ramRoot = if ([string]::IsNullOrEmpty($sub)) { $driveRoot } else { Join-Path $driveRoot $sub }
+    $minFreePct = Resolve-AgyTestLowSpaceWarnPct -BuildConfig $bld
 
     return [pscustomobject]@{
-        DriveRoot = $driveRoot
-        RamRoot   = $ramRoot
+        DriveRoot  = $driveRoot
+        RamRoot    = $ramRoot
+        MinFreePct = $minFreePct
     }
 }
 
@@ -801,7 +865,8 @@ function Invoke-AgyTestOrphanGc {
 function Resolve-AgyTestRamTarget {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][int]$MinFreeMB,
+        [Parameter(Mandatory = $false)][int]$MinFreeMB = 0,
+        [Parameter(Mandatory = $false)][int]$MinFreePct = 10,
         [AllowEmptyString()][AllowNull()][string]$RamDiskRoot = ''
     )
 
@@ -809,6 +874,8 @@ function Resolve-AgyTestRamTarget {
     $isOverride = $false
     $ramRoot = $null
     $driveRoot = $null
+    $configPath = Join-Path $crbDataDir 'config.json'
+    $effectivePct = [Math]::Min(20, [Math]::Max(5, $MinFreePct))
 
     if (-not [string]::IsNullOrWhiteSpace($RamDiskRoot)) {
         $isOverride = $true
@@ -829,15 +896,20 @@ function Resolve-AgyTestRamTarget {
             return [pscustomobject]@{ Available = $false; BlockingReason = 'crb-drive-c-forbidden' }
         }
         $ramRoot = $normRam
+        if (-not $PSBoundParameters.ContainsKey('MinFreePct')) {
+            $effectivePct = Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $configPath -DefaultPct 10
+        }
     }
     else {
-        $configPath = Join-Path $crbDataDir 'config.json'
         $resolvedCfg = Resolve-AgyTestActiveRamRootFromConfig -ConfigPath $configPath
         if ($null -eq $resolvedCfg) {
             return [pscustomobject]@{ Available = $false; BlockingReason = 'crb-inactive-or-missing' }
         }
         $ramRoot = $resolvedCfg.RamRoot
         $driveRoot = $resolvedCfg.DriveRoot
+        if (-not $PSBoundParameters.ContainsKey('MinFreePct')) {
+            $effectivePct = [Math]::Min(20, [Math]::Max(5, [int]$resolvedCfg.MinFreePct))
+        }
     }
 
     if ([string]::IsNullOrWhiteSpace($ramRoot) -or (-not [System.IO.Directory]::Exists($ramRoot))) {
@@ -848,7 +920,18 @@ function Resolve-AgyTestRamTarget {
     if (-not $driveInfo.IsReady) {
         return [pscustomobject]@{ Available = $false; BlockingReason = 'drive-not-ready' }
     }
-    $minFreeBytes = [int64]$MinFreeMB * 1024L * 1024L
+
+    $minFreeBytes = 0L
+    if ($MinFreeMB -gt 0) {
+        $minFreeBytes = [int64]$MinFreeMB * 1024L * 1024L
+    }
+    else {
+        if ([int64]$driveInfo.TotalSize -le 0) {
+            return [pscustomobject]@{ Available = $false; BlockingReason = 'low-free-space' }
+        }
+        $minFreeBytes = [int64][math]::Ceiling([double]$driveInfo.TotalSize * ($effectivePct / 100.0))
+    }
+
     if ([int64]$driveInfo.AvailableFreeSpace -lt $minFreeBytes) {
         return [pscustomobject]@{ Available = $false; BlockingReason = 'low-free-space' }
     }
@@ -961,7 +1044,7 @@ function Enter-TestRamScratch {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$ProjectName = '',
-        [Parameter(Mandatory = $false)][ValidateRange(1, 1048576)][int]$MinFreeMB = 1024,
+        [Parameter(Mandatory = $false)][ValidateRange(0, 1048576)][int]$MinFreeMB = 0,
         [Parameter(Mandatory = $false)][switch]$NoRamTemp,
         [Parameter(Mandatory = $false)][switch]$CiOnly,
         [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$RamDiskRoot = '',

@@ -4,6 +4,63 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getAntigravityAppDataDir } from './dataDir.mjs';
 
+const SIDECAR_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/;
+const HTML_ESCAPE_MAP = Object.freeze({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+});
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+}
+
+function readSemverFromManifest(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return '';
+    }
+    const rawText = fs.readFileSync(filePath, 'utf8');
+    const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+    const parsed = JSON.parse(cleanText);
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.version !== 'string') {
+      return '';
+    }
+    const normalized = parsed.version.trim().replace(/^[vV]/, '');
+    if (!SIDECAR_SEMVER_RE.test(normalized)) {
+      return '';
+    }
+    return `v${normalized}`;
+  } catch {
+    return '';
+  }
+}
+
+export function readSidecarVersion(webRoot) {
+  if (!webRoot || typeof webRoot !== 'string') {
+    return '';
+  }
+  const resolvedRoot = path.resolve(webRoot);
+  const candidates = [
+    path.join(resolvedRoot, 'package.json'),
+    path.resolve(resolvedRoot, '..', '..', 'plugin.json'),
+  ];
+  for (const candidate of candidates) {
+    const version = readSemverFromManifest(candidate);
+    if (version) {
+      return version;
+    }
+  }
+  return '';
+}
+
+export function injectSidecarVersion(html, version) {
+  const safeVersion = escapeHtml(version);
+  return String(html ?? '').replace(/<!--SIDECAR_VERSION-->/g, () => safeVersion);
+}
+
 function resolvePathForComparison(targetPath) {
   const resolved = path.resolve(targetPath);
   try {

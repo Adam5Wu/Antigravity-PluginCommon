@@ -14,9 +14,11 @@ import {
 import {
   constructSidecarApp,
   createSidecarApp,
+  injectSidecarVersion,
   isEntrypoint,
   jsonError,
   loadSidecarSdk,
+  readSidecarVersion,
   registerShutdownHandlers,
 } from '../js/sidecarBootstrap.mjs';
 import {
@@ -29,6 +31,7 @@ import {
 } from '../js/dataDir.mjs';
 import {
   ELEVATED_EXIT_CODES,
+  REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
   encodeProvisionerWireArgs,
 } from '../js/elevatedClient.mjs';
@@ -383,7 +386,7 @@ const jsUnitCases = [
 
     fs.writeFileSync(
       path.join(tmpBrokerDir, 'runtime.json'),
-      JSON.stringify({ port: 45123, token: 'tok-xyz', pid: process.pid })
+      JSON.stringify({ port: 45123, token: 'tok-xyz', pid: process.pid, protocolVersion: 2 })
     );
 
     const seenEvents = [];
@@ -1421,6 +1424,160 @@ const jsUnitCases = [
         }
       } finally {
         deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'sidecarBootstrap: readSidecarVersion and injectSidecarVersion handle primary, fallback, escaping, and $&',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_ver_');
+      try {
+        const pluginDir = path.join(tmpRoot, 'plugin');
+        const webRoot = path.join(pluginDir, 'sidecars', 'demo');
+        fs.mkdirSync(webRoot, { recursive: true });
+
+        // Both missing -> ''
+        assert.equal(readSidecarVersion(webRoot), '');
+        assert.equal(readSidecarVersion(''), '');
+
+        // Fallback to ../../plugin.json when package.json is absent
+        const pluginJsonPath = path.join(pluginDir, 'plugin.json');
+        fs.writeFileSync(pluginJsonPath, JSON.stringify({ version: '2.0.0' }), 'utf8');
+        assert.equal(readSidecarVersion(webRoot), 'v2.0.0');
+
+        // Primary package.json overrides plugin.json, trims leading v/V and whitespace, preserves pre-release
+        const pkgJsonPath = path.join(webRoot, 'package.json');
+        fs.writeFileSync(pkgJsonPath, JSON.stringify({ version: '  V3.1.4-beta.1  ' }), 'utf8');
+        assert.equal(readSidecarVersion(webRoot), 'v3.1.4-beta.1');
+
+        // Regression: BOM UTF-8 JSON and SemVer with both prerelease and build metadata
+        fs.writeFileSync(
+          pkgJsonPath,
+          Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ version: 'v1.2.3-rc.1+build.4' }), 'utf8')])
+        );
+        assert.equal(readSidecarVersion(webRoot), 'v1.2.3-rc.1+build.4');
+
+        // Malformed or invalid package.json falls back to plugin.json
+        for (const badPkg of ['{bad-json', JSON.stringify({ version: '3.1' }), JSON.stringify({ version: 123 })]) {
+          fs.writeFileSync(pkgJsonPath, badPkg, 'utf8');
+          assert.equal(readSidecarVersion(webRoot), 'v2.0.0');
+        }
+
+        // Malformed/invalid plugin.json + invalid package.json -> ''
+        for (const badPlugin of ['{bad', JSON.stringify({}), JSON.stringify({ version: 'latest' })]) {
+          fs.writeFileSync(pluginJsonPath, badPlugin, 'utf8');
+          assert.equal(readSidecarVersion(webRoot), '');
+        }
+
+        // injectSidecarVersion: basic, empty, HTML escaping, and $& / $$ replacement safety
+        const tpl = '<span id="panel-version"><!--SIDECAR_VERSION--></span>';
+        assert.equal(injectSidecarVersion(tpl, 'v2.0.0'), '<span id="panel-version">v2.0.0</span>');
+        assert.equal(injectSidecarVersion(tpl, ''), '<span id="panel-version"></span>');
+        assert.equal(injectSidecarVersion(tpl, null), '<span id="panel-version"></span>');
+        assert.equal(
+          injectSidecarVersion(tpl, 'v1.0.0<script>"&\'</script>'),
+          '<span id="panel-version">v1.0.0&lt;script&gt;&quot;&amp;&#39;&lt;/script&gt;</span>'
+        );
+        assert.equal(
+          injectSidecarVersion(tpl, 'v1.0.0-$&-$$'),
+          '<span id="panel-version">v1.0.0-$&amp;-$$</span>'
+        );
+        assert.equal(
+          injectSidecarVersion(tpl, 'v1.0.0-$$-$1'),
+          '<span id="panel-version">v1.0.0-$$-$1</span>'
+        );
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
+  {
+    name: 'elevatedClient: REQUIRED_ELEVATED_PROTOCOL_VERSION === 2 enforces runtime.json protocol before fetchImpl',
+    fn: async () => {
+      assert.equal(REQUIRED_ELEVATED_PROTOCOL_VERSION, 2);
+
+      const tmpBrokerDir = makeTempDir('pc_elev_proto_');
+      try {
+        let fetchCalls = 0;
+        const mockFetch = async () => {
+          fetchCalls += 1;
+          return new Response(
+            'event: outcome\ndata: {"outcome":"COMPLETED","exitCode":0,"message":"ok"}\n\n',
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+          );
+        };
+
+        const client = createElevatedIpcClient({
+          dataDirResolver: () => tmpBrokerDir,
+          callerPlugin: 'cached-ram-build',
+          fetchImpl: mockFetch,
+        });
+
+        const runtimePath = path.join(tmpBrokerDir, 'runtime.json');
+
+        // Valid protocolVersion: 2 with version string
+        fs.writeFileSync(
+          runtimePath,
+          JSON.stringify({ port: 45123, token: 'tok-v2', pid: process.pid, protocolVersion: 2, version: '2.0.0' })
+        );
+        const rtWithVer = client.readRuntime();
+        assert.equal(rtWithVer.protocolVersion, 2);
+        assert.equal(rtWithVer.version, '2.0.0');
+        const okRes = await client.request({
+          mode: 'ScriptText',
+          script: 'Write-Output 1',
+          workDir: tmpBrokerDir,
+          reason: 'v2 pass',
+        });
+        assert.equal(okRes.ok, true);
+        assert.equal(fetchCalls, 1);
+
+        // Valid protocolVersion: 2 without version string returns version: null
+        fs.writeFileSync(
+          runtimePath,
+          JSON.stringify({ port: 45123, token: 'tok-v2', pid: process.pid, protocolVersion: 2 })
+        );
+        const rtNoVer = client.readRuntime();
+        assert.equal(rtNoVer.protocolVersion, 2);
+        assert.equal(rtNoVer.version, null);
+
+        // Unsupported / malformed protocolVersion fails fast BEFORE fetchImpl is invoked
+        fetchCalls = 0;
+        const badCases = [
+          { label: 'omitted', rt: { port: 45123, token: 'tok', pid: process.pid }, expectedDetected: 1, msgRe: /older/i },
+          { label: 'null', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: null }, expectedDetected: 1, msgRe: /older/i },
+          { label: 'v1', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: 1 }, expectedDetected: 1, msgRe: /older/i },
+          { label: 'v3', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: 3 }, expectedDetected: 3, msgRe: /newer/i },
+          { label: 'zero', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: 0 }, expectedDetected: null, msgRe: /protocol/i },
+          { label: 'negative', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: -1 }, expectedDetected: null, msgRe: /protocol/i },
+          { label: 'string "2"', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: '2' }, expectedDetected: null, msgRe: /protocol/i },
+          { label: 'float 1.5', rt: { port: 45123, token: 'tok', pid: process.pid, protocolVersion: 1.5 }, expectedDetected: null, msgRe: /protocol/i },
+        ];
+
+        for (const c of badCases) {
+          fs.writeFileSync(runtimePath, JSON.stringify(c.rt));
+          const checkErr = (err) => {
+            assert.equal(err.code, 'ELEVATED_PROTOCOL_UNSUPPORTED', `${c.label}: code`);
+            assert.equal(err.exitCode, 1203, `${c.label}: exitCode`);
+            assert.equal(err.detectedProtocolVersion, c.expectedDetected, `${c.label}: detectedProtocolVersion`);
+            assert.equal(err.requiredProtocolVersion, 2, `${c.label}: requiredProtocolVersion`);
+            assert.match(err.message, c.msgRe, `${c.label}: message`);
+            return true;
+          };
+          assert.throws(() => client.readRuntime(), checkErr);
+          await assert.rejects(
+            () => client.request({
+              mode: 'ScriptText',
+              script: 'Write-Output 1',
+              workDir: tmpBrokerDir,
+              reason: `fail ${c.label}`,
+            }),
+            checkErr
+          );
+          assert.equal(fetchCalls, 0, `${c.label}: fetchImpl must not be called`);
+        }
+      } finally {
+        deleteDirectorySafeSync(tmpBrokerDir);
       }
     },
   },

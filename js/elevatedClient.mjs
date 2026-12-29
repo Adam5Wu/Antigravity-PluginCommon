@@ -3,6 +3,8 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { getAntigravityAppDataDir } from './dataDir.mjs';
 
+export const REQUIRED_ELEVATED_PROTOCOL_VERSION = 2;
+
 export const ELEVATED_EXIT_CODES = Object.freeze({
   0: 'OK',
   1201: 'CANCELLED',
@@ -148,7 +150,40 @@ export function createElevatedIpcClient({
       err.code = 1203;
       throw err;
     }
-    return { port, token, pid, runtimePath };
+
+    const rawProtocolVersion = rt?.protocolVersion;
+    let protocolVersion;
+    if (rawProtocolVersion === undefined || rawProtocolVersion === null) {
+      protocolVersion = 1;
+    } else if (Number.isInteger(rawProtocolVersion) && rawProtocolVersion >= 1) {
+      protocolVersion = rawProtocolVersion;
+    } else {
+      const err = new Error(
+        `Elevated Execution broker reported an invalid IPC protocol version (v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update or restart the Elevated Execution plugin.`
+      );
+      err.exitCode = 1203;
+      err.code = 'ELEVATED_PROTOCOL_UNSUPPORTED';
+      err.detectedProtocolVersion = null;
+      err.requiredProtocolVersion = REQUIRED_ELEVATED_PROTOCOL_VERSION;
+      throw err;
+    }
+
+    if (protocolVersion !== REQUIRED_ELEVATED_PROTOCOL_VERSION) {
+      const msg =
+        protocolVersion < REQUIRED_ELEVATED_PROTOCOL_VERSION
+          ? `Elevated Execution broker is running an older IPC protocol (v${protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} required). Update the Elevated Execution plugin to v2.0.0+.`
+          : `Elevated Execution broker is running a newer IPC protocol (v${protocolVersion}; v${REQUIRED_ELEVATED_PROTOCOL_VERSION} expected). Update the calling plugin.`;
+      const err = new Error(msg);
+      err.exitCode = 1203;
+      err.code = 'ELEVATED_PROTOCOL_UNSUPPORTED';
+      err.detectedProtocolVersion = protocolVersion;
+      err.requiredProtocolVersion = REQUIRED_ELEVATED_PROTOCOL_VERSION;
+      throw err;
+    }
+
+    const version =
+      typeof rt?.version === 'string' && rt.version.trim() ? rt.version.trim() : null;
+    return { port, token, pid, protocolVersion, version, runtimePath };
   }
 
   async function request({

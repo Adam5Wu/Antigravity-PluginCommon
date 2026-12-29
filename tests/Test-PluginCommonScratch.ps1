@@ -502,6 +502,160 @@ try {
         Remove-DirectoryReparseSafe -Path $orphanJunc
     }
 
+    Register-TestCase 'TestRamScratch: lowSpaceWarnPct percentage headroom, -RamDiskRoot config read, and explicit -MinFreeMB override' {
+        $caseDir = Join-Path $tempRoot 'ram_pct'
+        $substBack = Join-Path $caseDir 'subst_back'
+        $crbData = Join-Path $caseDir 'crb_data'
+        $origMockTemp = Join-Path $caseDir 'orig_temp'
+        foreach ($d in @($substBack, $crbData, $origMockTemp)) {
+            [void][System.IO.Directory]::CreateDirectory($d)
+        }
+
+        $envKeys = @(
+            'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
+            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_RAM_SCRATCH_ACTIVE', 'PYTHONDONTWRITEBYTECODE',
+            'CI', 'GITHUB_ACTIONS'
+        )
+        $savedEnv = @{}
+        foreach ($k in $envKeys) {
+            $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
+        }
+
+        $drive = ''
+        $activeHandle = $null
+        try {
+            $drive = New-MockSubstDrive -TargetDir $substBack
+            $ramRoot = "${drive}:\pct_root"
+            $locksDir = Join-Path $ramRoot 'tests\.locks'
+            [void][System.IO.Directory]::CreateDirectory($locksDir)
+
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $cfgPath = Join-Path $crbData 'config.json'
+            $writeCfgWithPct = {
+                param([bool]$IncludePct, $PctVal, [string]$State = 'active')
+                $buildObj = [ordered]@{ rootSubfolder = 'pct_root' }
+                if ($IncludePct) {
+                    $buildObj['lowSpaceWarnPct'] = $PctVal
+                }
+                $json = (@{
+                    schemaVersion = 1
+                    state         = $State
+                    pendingJob    = $null
+                    volume        = @{ driveLetter = $drive }
+                    build         = $buildObj
+                } | ConvertTo-Json -Depth 4)
+                [System.IO.File]::WriteAllText($cfgPath, $json, $utf8NoBom)
+            }
+
+            $env:CACHED_RAM_BUILD_DATA_DIR = $crbData
+            $env:TEMP = $origMockTemp
+            $env:TMP = $origMockTemp
+            Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:\CI -ErrorAction SilentlyContinue
+            Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
+
+            $driveInfo = New-Object System.IO.DriveInfo("${drive}:\")
+            $totalBytes = [int64]$driveInfo.TotalSize
+            $availBytes = [int64]$driveInfo.AvailableFreeSpace
+            $availMB = [math]::Floor($availBytes / 1MB)
+
+            # 1. Config parsing & omitted -MinFreeMB uses build.lowSpaceWarnPct (default 10%, custom 5..20%)
+            $pctCases = @(
+                @{ Label = 'absent'; Include = $false; Raw = $null; ExpectedPct = 10 },
+                @{ Label = 'below-min-4'; Include = $true; Raw = 4; ExpectedPct = 10 },
+                @{ Label = 'above-max-21'; Include = $true; Raw = 21; ExpectedPct = 10 },
+                @{ Label = 'float-10.5'; Include = $true; Raw = 10.5; ExpectedPct = 10 },
+                @{ Label = 'non-numeric'; Include = $true; Raw = 'abc'; ExpectedPct = 10 },
+                @{ Label = 'null-val'; Include = $true; Raw = $null; ExpectedPct = 10 },
+                @{ Label = 'custom-5'; Include = $true; Raw = 5; ExpectedPct = 5 },
+                @{ Label = 'custom-15'; Include = $true; Raw = 15; ExpectedPct = 15 },
+                @{ Label = 'custom-20'; Include = $true; Raw = 20; ExpectedPct = 20 }
+            )
+
+            foreach ($tc in $pctCases) {
+                & $writeCfgWithPct $tc.Include $tc.Raw 'active'
+                $resolvedCfg = Resolve-AgyTestActiveRamRootFromConfig -ConfigPath $cfgPath
+                Assert-True ($null -ne $resolvedCfg) "Config must resolve for $($tc.Label)"
+                Assert-Equal ([int]$resolvedCfg.MinFreePct) $tc.ExpectedPct "MinFreePct for $($tc.Label)"
+
+                $minFreeBytes = [int64][math]::Ceiling([double]$totalBytes * ($tc.ExpectedPct / 100.0))
+                $expectedPass = ($totalBytes -gt 0) -and ($availBytes -ge $minFreeBytes)
+
+                $targetCheck = Resolve-AgyTestRamTarget
+                Assert-Equal ([bool]$targetCheck.Available) $expectedPass "Resolve-AgyTestRamTarget omitted -MinFreeMB for $($tc.Label)"
+
+                $activeHandle = Enter-TestRamScratch -ProjectName "Pct_$($tc.Label)" -Quiet
+                Assert-Equal ([bool]$activeHandle.Active) $expectedPass "Enter-TestRamScratch omitted -MinFreeMB for $($tc.Label)"
+                if ($expectedPass) {
+                    Exit-TestRamScratch -Handle $activeHandle -Quiet
+                    $activeHandle = $null
+                }
+                else {
+                    Assert-Equal $activeHandle.FallbackReason 'low-free-space' "Low free space reason for $($tc.Label)"
+                    $activeHandle = $null
+                }
+            }
+
+            # 2. -RamDiskRoot override still reads build.lowSpaceWarnPct from config.json (even when config state is not active)
+            & $writeCfgWithPct $true 15 'unmounted'
+            $overrideMinBytes = [int64][math]::Ceiling([double]$totalBytes * (15 / 100.0))
+            $overrideExpectedPass = ($totalBytes -gt 0) -and ($availBytes -ge $overrideMinBytes)
+            $overrideTarget = Resolve-AgyTestRamTarget -RamDiskRoot $ramRoot
+            Assert-Equal ([bool]$overrideTarget.Available) $overrideExpectedPass '-RamDiskRoot target respects config.json lowSpaceWarnPct'
+
+            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideRoot' -RamDiskRoot $ramRoot -Quiet
+            Assert-Equal ([bool]$activeHandle.Active) $overrideExpectedPass '-RamDiskRoot Enter-TestRamScratch respects config.json lowSpaceWarnPct'
+            if ($overrideExpectedPass) {
+                Exit-TestRamScratch -Handle $activeHandle -Quiet
+            }
+            $activeHandle = $null
+
+            # -RamDiskRoot without config.json falls back to default 10%
+            [System.IO.File]::Delete($cfgPath)
+            $defaultMinBytes = [int64][math]::Ceiling([double]$totalBytes * (10 / 100.0))
+            $defaultExpectedPass = ($totalBytes -gt 0) -and ($availBytes -ge $defaultMinBytes)
+            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideNoCfg' -RamDiskRoot $ramRoot -Quiet
+            Assert-Equal ([bool]$activeHandle.Active) $defaultExpectedPass '-RamDiskRoot without config.json defaults to 10%'
+            if ($defaultExpectedPass) {
+                Exit-TestRamScratch -Handle $activeHandle -Quiet
+            }
+            $activeHandle = $null
+
+            # 3. Explicit -MinFreeMB overrides the percentage gate
+            & $writeCfgWithPct $true 5 'active'
+            if ($availMB -ge 1) {
+                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitPass' -MinFreeMB 1 -Quiet
+                Assert-True $activeHandle.Active 'Explicit -MinFreeMB 1 passes when >= 1 MB free'
+                Exit-TestRamScratch -Handle $activeHandle -Quiet
+                $activeHandle = $null
+            }
+            if ($availMB -lt 1048575) {
+                $reqMB = [int][Math]::Min(1048576, $availMB + 65536)
+                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitFail' -MinFreeMB $reqMB -Quiet
+                Assert-True (-not $activeHandle.Active) 'Explicit -MinFreeMB above available space overrides 5% gate and falls back'
+                Assert-Equal $activeHandle.FallbackReason 'low-free-space' 'Explicit -MinFreeMB fallback reason'
+                $activeHandle = $null
+            }
+        }
+        finally {
+            if ($null -ne $activeHandle -and $activeHandle.Active) {
+                try { Exit-TestRamScratch -Handle $activeHandle -Quiet } catch {}
+            }
+            foreach ($k in $envKeys) {
+                if ($null -eq $savedEnv[$k]) {
+                    [System.Environment]::SetEnvironmentVariable($k, $null, 'Process')
+                }
+                else {
+                    [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+                }
+            }
+            Remove-MockSubstDrive -DriveLetter $drive
+        }
+    }
+
     Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommonScratch' -InvokeCase {
         param($caseItem)
         Invoke-TestCase -Name $caseItem.Name -Body $caseItem.Body
