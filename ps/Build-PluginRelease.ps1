@@ -177,6 +177,7 @@ function Test-SharedRuntimeRelPath {
     if ($RelInSharedForward -ieq 'ps/Mirror-PluginFiles.ps1') { return $true }
     if ($RelInSharedForward -ilike 'js/*.mjs') { return $true }
     if ($RelInSharedForward -ilike 'ui/*.js') { return $true }
+    if ($RelInSharedForward -ilike 'ui/*.css') { return $true }
 
     foreach ($pat in @($ExtraIncludePatterns)) {
         if ([string]::IsNullOrWhiteSpace($pat)) { continue }

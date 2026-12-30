@@ -3,8 +3,37 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const DEFAULT_VIEWPORT = { width: 420, height: 800 };
+const DEFAULT_VIEWPORT = { width: 420, height: 800, deviceScaleFactor: 1 };
 let failureArtifactSeq = 0;
+
+export const HOST_THEME_PALETTES = Object.freeze({
+  dark: Object.freeze({
+    '--background': '#18181b',
+    '--card': '#202124',
+    '--foreground': '#e4e4e7',
+    '--secondary-foreground': '#cbd5e1',
+    '--muted-foreground': '#94a3b8',
+    '--placeholder': '#71717a',
+    '--border': 'rgba(255, 255, 255, 0.12)',
+    '--card-border': 'rgba(255, 255, 255, 0.12)',
+    '--primary': '#2563eb',
+    '--primary-foreground': '#ffffff',
+    '--error': '#f87171',
+  }),
+  light: Object.freeze({
+    '--background': '#f4f5f7',
+    '--card': '#ffffff',
+    '--foreground': '#18181b',
+    '--secondary-foreground': '#334155',
+    '--muted-foreground': '#64748b',
+    '--placeholder': '#94a3b8',
+    '--border': 'rgba(0, 0, 0, 0.12)',
+    '--card-border': 'rgba(0, 0, 0, 0.11)',
+    '--primary': '#007acc',
+    '--primary-foreground': '#ffffff',
+    '--error': '#dc2626',
+  }),
+});
 
 const KEY_DEFS = {
   Enter: { code: 'Enter', key: 'Enter', vk: 13 },
@@ -357,7 +386,7 @@ class BrowserPage {
     this.#cdp = cdp;
     this.#targetId = targetId;
     this.#sessionId = sessionId;
-    this.#viewport = { ...viewport };
+    this.#viewport = { ...viewport, deviceScaleFactor: viewport?.deviceScaleFactor ?? 1 };
     this.#unsubs = [];
     this.#requestsById = new Map();
     this.#loadWaiters = new Set();
@@ -466,7 +495,9 @@ class BrowserPage {
     await this.#send('Log.enable');
     await this.#send('Network.enable');
     await this.#send('DOM.enable');
-    await this.setViewport(this.#viewport.width, this.#viewport.height);
+    await this.setViewport(this.#viewport.width, this.#viewport.height, {
+      deviceScaleFactor: this.#viewport.deviceScaleFactor ?? 1,
+    });
     await this.#send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
         const violations = [];
@@ -490,14 +521,127 @@ class BrowserPage {
     });
   }
 
-  async setViewport(width, height) {
-    this.#viewport = { width, height };
+  async setViewport(width, height, { deviceScaleFactor = 1 } = {}) {
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+      throw new RangeError(`setViewport requires positive finite width and height, got (${width}, ${height}).`);
+    }
+    if (!Number.isFinite(deviceScaleFactor) || deviceScaleFactor <= 0) {
+      throw new RangeError(`setViewport requires a positive finite deviceScaleFactor, got ${deviceScaleFactor}.`);
+    }
+    this.#viewport = { width, height, deviceScaleFactor };
     await this.#send('Emulation.setDeviceMetricsOverride', {
       width,
       height,
-      deviceScaleFactor: 1,
+      deviceScaleFactor,
       mobile: false,
     });
+  }
+
+  async setTheme(theme, { cssVariables } = {}) {
+    if (theme !== 'dark' && theme !== 'light') {
+      throw new TypeError(`setTheme requires 'dark' or 'light', got ${JSON.stringify(theme)}.`);
+    }
+    await this.#send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: theme }],
+    });
+    await this.dispatchHostMessage({
+      type: 'theme-change',
+      payload: {
+        cssVariables: {
+          ...HOST_THEME_PALETTES[theme],
+          ...(cssVariables || {}),
+        },
+      },
+    });
+    await this.waitFor(
+      (expected) => document.documentElement.dataset.theme === expected,
+      { args: [theme], message: `${theme} theme sync` },
+    );
+    await this.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+  }
+
+  async capturePng({
+    fullPage = false,
+    scrollContainerSelector = null,
+    clip = null,
+    omitBackground = false,
+  } = {}) {
+    const prev = {
+      width: this.#viewport.width,
+      height: this.#viewport.height,
+      deviceScaleFactor: this.#viewport.deviceScaleFactor ?? 1,
+    };
+    try {
+      if (fullPage === true && !clip) {
+        if (scrollContainerSelector) {
+          const info = await this.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            if (!el) return { found: false, extraHeight: 0 };
+            el.scrollTop = 0;
+            return {
+              found: true,
+              extraHeight: Math.max(0, Math.ceil(el.scrollHeight - el.clientHeight)),
+            };
+          }, scrollContainerSelector);
+          if (!info?.found) {
+            throw new Error(`capturePng scrollContainerSelector not found: ${scrollContainerSelector}`);
+          }
+          if (info.extraHeight > 0) {
+            await this.setViewport(prev.width, prev.height + info.extraHeight, {
+              deviceScaleFactor: prev.deviceScaleFactor,
+            });
+            await this.evaluate(
+              () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+            );
+          }
+        } else {
+          const targetHeight = await this.evaluate(() => {
+            window.scrollTo(0, 0);
+            return Math.ceil(
+              Math.max(
+                document.documentElement.scrollHeight,
+                document.body?.scrollHeight || 0,
+                window.innerHeight,
+              ),
+            );
+          });
+          if (Number.isFinite(targetHeight) && targetHeight > prev.height) {
+            await this.setViewport(prev.width, targetHeight, {
+              deviceScaleFactor: prev.deviceScaleFactor,
+            });
+            await this.evaluate(
+              () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+            );
+          }
+        }
+      }
+
+      const params = { format: 'png' };
+      if (omitBackground) {
+        params.omitBackground = true;
+      }
+      if (clip) {
+        params.clip = { ...clip, scale: clip.scale ?? 1 };
+      }
+      const shot = await this.#send('Page.captureScreenshot', params, 15000);
+      if (!shot?.data) {
+        throw new Error('CDP Page.captureScreenshot returned empty image data.');
+      }
+      return Buffer.from(shot.data, 'base64');
+    } finally {
+      const curScale = this.#viewport.deviceScaleFactor ?? 1;
+      if (
+        this.#viewport.width !== prev.width ||
+        this.#viewport.height !== prev.height ||
+        curScale !== prev.deviceScaleFactor
+      ) {
+        await this.setViewport(prev.width, prev.height, {
+          deviceScaleFactor: prev.deviceScaleFactor,
+        });
+      }
+    }
   }
 
   #createLoadWaiter(timeoutMs) {
@@ -1060,10 +1204,10 @@ class BrowserPage {
 
   async assertThemeAndApiContract({
     token,
-    darkBg = '#1b1b1b',
-    darkFg = '#eaeaea',
-    lightBg = '#fafafa',
-    lightFg = '#222222',
+    darkBg = HOST_THEME_PALETTES.dark['--background'],
+    darkFg = HOST_THEME_PALETTES.dark['--foreground'],
+    lightBg = HOST_THEME_PALETTES.light['--background'],
+    lightFg = HOST_THEME_PALETTES.light['--foreground'],
     apiPrefix = '/api/',
     minApiCalls = 1,
   } = {}) {
@@ -1072,14 +1216,26 @@ class BrowserPage {
     }
     await this.dispatchHostMessage({
       type: 'theme-change',
-      payload: { cssVariables: { '--background': darkBg, '--foreground': darkFg } },
+      payload: {
+        cssVariables: {
+          ...HOST_THEME_PALETTES.dark,
+          '--background': darkBg,
+          '--foreground': darkFg,
+        },
+      },
     });
     await this.waitFor(() => document.documentElement.dataset.theme === 'dark', {
       message: 'dark theme sync',
     });
     await this.dispatchHostMessage({
       type: 'theme-change',
-      payload: { cssVariables: { '--background': lightBg, '--foreground': lightFg } },
+      payload: {
+        cssVariables: {
+          ...HOST_THEME_PALETTES.light,
+          '--background': lightBg,
+          '--foreground': lightFg,
+        },
+      },
     });
     await this.waitFor(() => document.documentElement.dataset.theme === 'light', {
       message: 'light theme sync',

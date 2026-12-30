@@ -1,0 +1,48 @@
+/*
+ * Shared Antigravity Side Pane Theme Tokens.
+ * Automatically prepended into GET /styles.css by registerClassicUiRoutes().
+ */
+:root {
+  color-scheme: light;
+  --agy-bg: var(--background, #f7f7f8);
+  --agy-surface: var(--card, #ffffff);
+  --agy-fg: var(--foreground, #1d1f21);
+  --agy-fg-2: var(--secondary-foreground, #3d4348);
+  --agy-fg-muted: var(--muted-foreground, #616b74);
+  --agy-fg-faint: var(--placeholder, #949ea7);
+  --agy-border: var(--border, rgba(0, 0, 0, 0.12));
+  --agy-card-border: var(--card-border, rgba(0, 0, 0, 0.11));
+  --agy-primary: var(--primary, #007acc);
+  --agy-primary-fg: var(--primary-foreground, #ffffff);
+  --agy-error: var(--error, #cb3d3d);
+  --agy-success: #1f8b4c;
+  --agy-warning: #b46d0a;
+  --agy-info: #0277bd;
+
+  --agy-hover: color-mix(in srgb, var(--agy-fg) 6%, transparent);
+  --agy-field: color-mix(in srgb, var(--agy-fg) 4.5%, transparent);
+  --agy-badge-bg: color-mix(in srgb, var(--agy-fg) 8%, transparent);
+  --agy-ring: color-mix(in srgb, var(--agy-primary) 65%, transparent);
+
+  --agy-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --agy-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace);
+
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --agy-error: var(--error, #f87171);
+  --agy-success: #4ade80;
+  --agy-warning: #fbbf24;
+  --agy-info: #38bdf8;
+  --agy-hover: color-mix(in srgb, var(--agy-fg) 8%, transparent);
+  --agy-field: color-mix(in srgb, var(--agy-fg) 7%, transparent);
+  --agy-badge-bg: color-mix(in srgb, var(--agy-fg) 10%, transparent);
+}
+
+.hidden {
+  display: none !important;
+}

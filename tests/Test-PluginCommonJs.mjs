@@ -2239,6 +2239,120 @@ const jsUnitCases = [
       }
     },
   },
+  {
+    name: 'sidecarBootstrap: registerClassicUiRoutes prepends themeTokens.css, hides /shared/ route, and combines CSS mtime',
+    fn: () => {
+      const tmpRoot = makeTempDir('pc_ui_tokens_');
+      try {
+        const pluginDir = path.join(tmpRoot, 'plugin');
+        const sharedUiDir = path.join(pluginDir, 'shared', 'ui');
+        const webRoot = path.join(pluginDir, 'sidecars', 'demo');
+        fs.mkdirSync(sharedUiDir, { recursive: true });
+        fs.mkdirSync(webRoot, { recursive: true });
+
+        fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify({ version: '1.0.0' }), 'utf8');
+        fs.writeFileSync(path.join(webRoot, 'app.js'), 'export const READY = true;\n', 'utf8');
+        fs.writeFileSync(
+          path.join(webRoot, 'index.html'),
+          '<html><head><link rel="stylesheet" href="/styles.css"></head><body><script src="/app.js"></script></body></html>',
+          'utf8'
+        );
+        const cssPath = path.join(webRoot, 'styles.css');
+        fs.writeFileSync(cssPath, '.panel { color: var(--agy-fg); }\n', 'utf8');
+        const tokensPath = path.join(sharedUiDir, 'themeTokens.css');
+        // Deliberately omit trailing newline to verify clean newline join before pluginCss
+        fs.writeFileSync(tokensPath, ':root { --agy-fg: #1d1f21; }', 'utf8');
+
+        const pageHandlers = new Map();
+        const apiHandlers = new Map();
+        const mockApp = {
+          page: (route, fn) => pageHandlers.set(route, fn),
+          api: (route, fn, method) => apiHandlers.set(`${method}:${route}`, fn),
+        };
+        class MockResponse {
+          constructor(body, init) {
+            this.body = body;
+            this.contentType = init.contentType;
+            this.headers = init.headers;
+          }
+        }
+
+        const reg = registerClassicUiRoutes(mockApp, {
+          webRoot,
+          sharedUiDir,
+          ResponseCtor: MockResponse,
+          bootAssetVersion: 'bootfallback',
+        });
+
+        // No /shared/ui/themeTokens.css or /shared/* route exposed
+        assert.equal(apiHandlers.has('GET:/shared/ui/themeTokens.css'), false);
+        assert.equal(pageHandlers.has('/shared/ui/themeTokens.css'), false);
+        assert.equal(
+          [...apiHandlers.keys(), ...pageHandlers.keys()].some((k) => k.includes('/shared/')),
+          false
+        );
+
+        // GET /styles.css prepends themeTokens.css ahead of webRoot/styles.css
+        const cssRes = apiHandlers.get('GET:/styles.css')();
+        assert.equal(cssRes.contentType, 'text/css; charset=utf-8');
+        assert.deepEqual(cssRes.headers, { 'Cache-Control': 'no-store' });
+        assert.equal(
+          cssRes.body,
+          ':root { --agy-fg: #1d1f21; }\n.panel { color: var(--agy-fg); }\n'
+        );
+
+        // Combined mtime version changes when either styles.css or themeTokens.css mtime changes
+        const expectedStylesVer = Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36);
+        const expectedTokensVer = Math.trunc(fs.statSync(tokensPath).mtimeMs).toString(36);
+        const v1 = reg.getAssetVersion('styles.css');
+        assert.equal(v1, `${expectedStylesVer}-${expectedTokensVer}`);
+        assert.ok(pageHandlers.get('/')().body.includes(`href="/styles.css?v=${v1}"`));
+
+        const bumpedCss = new Date(Date.now() + 10_000);
+        fs.utimesSync(cssPath, bumpedCss, bumpedCss);
+        const v2 = reg.getAssetVersion('styles.css');
+        assert.notEqual(v2, v1);
+
+        const bumpedTokens = new Date(Date.now() + 25_000);
+        fs.utimesSync(tokensPath, bumpedTokens, bumpedTokens);
+        const v3 = reg.getAssetVersion('styles.css');
+        assert.notEqual(v3, v2);
+        assert.ok(pageHandlers.get('/')().body.includes(`href="/styles.css?v=${v3}"`));
+
+        // Missing webRoot/styles.css falls back to bootAssetVersion even while themeTokens.css exists
+        fs.unlinkSync(cssPath);
+        assert.equal(reg.getAssetVersion('styles.css'), 'bootfallback');
+
+        // Restore styles.css and remove themeTokens.css -> falls back cleanly to primaryVer only
+        fs.writeFileSync(cssPath, '.panel { color: #222; }\n', 'utf8');
+        fs.unlinkSync(tokensPath);
+        const singleVer = Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36);
+        assert.equal(reg.getAssetVersion('styles.css'), singleVer);
+        assert.equal(apiHandlers.get('GET:/styles.css')().body, '.panel { color: #222; }\n');
+
+        // Falsy sharedUiDir (null and '') never throws ERR_INVALID_ARG_TYPE and serves pluginCss directly
+        for (const falsySharedUi of [null, '']) {
+          const falsyApi = new Map();
+          const falsyReg = registerClassicUiRoutes(
+            {
+              page: () => {},
+              api: (route, fn, method) => falsyApi.set(`${method}:${route}`, fn),
+            },
+            {
+              webRoot,
+              sharedUiDir: falsySharedUi,
+              ResponseCtor: MockResponse,
+              bootAssetVersion: 'bootfallback',
+            }
+          );
+          assert.equal(falsyReg.getAssetVersion('styles.css'), singleVer);
+          assert.equal(falsyApi.get('GET:/styles.css')().body, '.panel { color: #222; }\n');
+        }
+      } finally {
+        deleteDirectorySafeSync(tmpRoot);
+      }
+    },
+  },
 ];
 
 registerOrderedTests(test, jsUnitCases, { salt: 'Test-PluginCommonJs' });

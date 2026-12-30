@@ -346,9 +346,10 @@ export function registerClassicUiRoutes(
     throw new TypeError('registerClassicUiRoutes requires a ResponseCtor constructor.');
   }
 
+  const themeTokensPath = sharedUiDir ? path.join(sharedUiDir, 'themeTokens.css') : null;
   const bundleServer = createClassicUiBundleServer({
     entryPath: path.join(webRoot, 'app.js'),
-    allowedRoots: [webRoot, sharedUiDir],
+    allowedRoots: sharedUiDir ? [webRoot, sharedUiDir] : [webRoot],
     ...(exposeGlobal ? { exposeGlobal } : {}),
     watchMtimes: true,
   });
@@ -356,11 +357,21 @@ export function registerClassicUiRoutes(
   const noStore = { 'Cache-Control': 'no-store' };
 
   function getAssetVersion(filename) {
+    let primaryVer;
     try {
-      return Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
+      primaryVer = Math.trunc(fs.statSync(path.join(webRoot, filename)).mtimeMs).toString(36);
     } catch {
       return bootAssetVersion;
     }
+    if (filename === 'styles.css' && themeTokensPath) {
+      try {
+        const tokensMtime = Math.trunc(fs.statSync(themeTokensPath).mtimeMs).toString(36);
+        return `${primaryVer}-${tokensMtime}`;
+      } catch {
+        return primaryVer;
+      }
+    }
+    return primaryVer;
   }
 
   app.page('/', () => {
@@ -393,11 +404,18 @@ export function registerClassicUiRoutes(
 
   app.api(
     '/styles.css',
-    () =>
-      new ResponseCtor(fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8'), {
+    () => {
+      const pluginCss = fs.readFileSync(path.join(webRoot, 'styles.css'), 'utf8');
+      let css = pluginCss;
+      if (themeTokensPath && fs.existsSync(themeTokensPath)) {
+        const tokensCss = fs.readFileSync(themeTokensPath, 'utf8');
+        css = tokensCss.endsWith('\n') ? `${tokensCss}${pluginCss}` : `${tokensCss}\n${pluginCss}`;
+      }
+      return new ResponseCtor(css, {
         contentType: 'text/css; charset=utf-8',
         headers: noStore,
-      }),
+      });
+    },
     'GET'
   );
 

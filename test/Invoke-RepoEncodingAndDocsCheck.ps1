@@ -36,6 +36,9 @@ param(
     [switch]$SkipDocsCheck,
 
     [Parameter(Mandatory = $false)]
+    [switch]$CheckRelativeLinksOnly,
+
+    [Parameter(Mandatory = $false)]
     [switch]$Quiet
 )
 
@@ -45,6 +48,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TestCliResolvers.ps1')
 
 $resolvedRoot = (Resolve-Path -LiteralPath $RepoRoot).Path.TrimEnd('\', '/')
+$rootFullInput = if ($resolvedRoot -match '^[A-Za-z]:$') { "$resolvedRoot\" } else { $resolvedRoot }
+$resolvedRootPrefix = [System.IO.Path]::GetFullPath($rootFullInput).TrimEnd('\', '/') + '\'
 $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $errors = New-Object System.Collections.Generic.List[string]
 
@@ -87,6 +92,34 @@ $pyFiles = New-Object System.Collections.Generic.List[string]
 foreach ($f in $allFiles) {
     $rel = $f.FullName.Substring($resolvedRoot.Length).TrimStart('\')
     $ext = $f.Extension.ToLowerInvariant()
+    if ($CheckRelativeLinksOnly) {
+        if ($ext -ne '.md') {
+            continue
+        }
+        $checkedCount++
+        $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+        $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        try {
+            if ($hasBom) {
+                $payload = New-Object byte[] ($bytes.Length - 3)
+                [Array]::Copy($bytes, 3, $payload, 0, $payload.Length)
+                $text = $utf8Strict.GetString($payload)
+            }
+            else {
+                $text = $utf8Strict.GetString($bytes)
+            }
+            $mdFiles.Add([pscustomobject]@{
+                Rel      = $rel
+                FullName = $f.FullName
+                Text     = $text
+            })
+        }
+        catch {
+            $errors.Add("${rel}: $($_.Exception.Message)")
+        }
+        continue
+    }
+
     $isBomReq = $bomExtensions.Contains($ext)
     $isNoBomReq = ($noBomExtensions -contains $ext) -or ($noBomExactNames -contains $f.Name)
     if (-not $isBomReq -and -not $isNoBomReq) {
@@ -155,7 +188,7 @@ foreach ($f in $allFiles) {
 
 # Manifest & version parity checks
 $hasPluginJson = $jsonMap.ContainsKey('plugin.json')
-if ($RequirePluginManifest -or $hasPluginJson) {
+if (-not $CheckRelativeLinksOnly -and ($RequirePluginManifest -or $hasPluginJson)) {
     if (-not $hasPluginJson) {
         $errors.Add('Missing plugin.json')
     }
@@ -238,7 +271,7 @@ if ($RequirePluginManifest -or $hasPluginJson) {
 }
 
 # JS/MJS syntax check via single Node invocation (checkSyntax.mjs)
-if (-not $SkipNodeCheck -and $jsFiles.Count -gt 0) {
+if (-not $CheckRelativeLinksOnly -and -not $SkipNodeCheck -and $jsFiles.Count -gt 0) {
     $checkSyntaxScript = Join-Path $PSScriptRoot 'checkSyntax.mjs'
     if (-not [System.IO.File]::Exists($checkSyntaxScript)) {
         $errors.Add("Missing checkSyntax.mjs at '$checkSyntaxScript'")
@@ -302,7 +335,7 @@ if (-not $SkipNodeCheck -and $jsFiles.Count -gt 0) {
 }
 
 # Batched Python py_compile check (zero __pycache__ left in repo)
-if (-not $SkipPythonCheck -and $pyFiles.Count -gt 0) {
+if (-not $CheckRelativeLinksOnly -and -not $SkipPythonCheck -and $pyFiles.Count -gt 0) {
     $pyExe = Resolve-PythonToolCommand
     $tempPycDir = Join-Path ([System.IO.Path]::GetTempPath()) ('agy_pyc_' + [Guid]::NewGuid().ToString('N'))
     [void][System.IO.Directory]::CreateDirectory($tempPycDir)
@@ -332,65 +365,85 @@ if (-not $SkipPythonCheck -and $pyFiles.Count -gt 0) {
 # DOCS_STYLE.md hygiene checks
 if (-not $SkipDocsCheck) {
     $extraTokens = New-Object System.Collections.Generic.List[string]
-    foreach ($rawTok in @($ExtraForbiddenDocTokens)) {
-        if ([string]::IsNullOrWhiteSpace($rawTok)) { continue }
-        foreach ($part in ($rawTok -split '[,;\r\n]+')) {
-            $trimmed = $part.Trim()
-            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
-                $extraTokens.Add($trimmed)
+    $userPathPattern = '(?i)(?:\b[A-Za-z]:[/\\]Users[/\\](?!<|\{|Public\b|Default\b)[A-Za-z0-9._-]+[/\\]|(?<![A-Za-z0-9_])/(?:Users|home)/(?!<|\{)[A-Za-z0-9._-]+/)'
+    $timingClaimPattern = '(?i)(?:(?:typically|usually|normally|roughly|about|approx\.?|approximately)\s+(?:finishes|takes|completes|runs)\s+in\s+~?\d+|(?:finishes|completes)\s+in\s+~\d+(?:\s*[-–—]\s*\d+)?\s*(?:s|sec|secs|seconds|min|mins|minutes)\b)'
+    if (-not $CheckRelativeLinksOnly) {
+        foreach ($rawTok in @($ExtraForbiddenDocTokens)) {
+            if ([string]::IsNullOrWhiteSpace($rawTok)) { continue }
+            foreach ($part in ($rawTok -split '[,;\r\n]+')) {
+                $trimmed = $part.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                    $extraTokens.Add($trimmed)
+                }
             }
         }
     }
 
-    $userPathPattern = '(?i)(?:\b[A-Za-z]:[/\\]Users[/\\](?!<|\{|Public\b|Default\b)[A-Za-z0-9._-]+[/\\]|(?<![A-Za-z0-9_])/(?:Users|home)/(?!<|\{)[A-Za-z0-9._-]+/)'
-    $timingClaimPattern = '(?i)(?:(?:typically|usually|normally|roughly|about|approx\.?|approximately)\s+(?:finishes|takes|completes|runs)\s+in\s+~?\d+|(?:finishes|completes)\s+in\s+~\d+(?:\s*[-–—]\s*\d+)?\s*(?:s|sec|secs|seconds|min|mins|minutes)\b)'
-
     foreach ($mf in $mdFiles) {
-        foreach ($tok in $extraTokens) {
-            if ($mf.Text.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $errors.Add("$($mf.Rel): contains forbidden token '$tok'")
-            }
-        }
-
-        if ($mf.Text -match $userPathPattern) {
-            $errors.Add("$($mf.Rel): contains hardcoded machine user path '$($Matches[0])'")
-        }
-        if ($mf.Text -match $timingClaimPattern) {
-            $errors.Add("$($mf.Rel): contains stale runtime timing claim '$($Matches[0])'")
-        }
-
         $noCodeBlocks = [regex]::Replace($mf.Text, '```[\s\S]*?```', ' ')
         $noFrontmatter = [regex]::Replace($noCodeBlocks, '\A---[\s\S]*?---\s*', ' ')
-        $codeSpans = @([regex]::Matches($noFrontmatter, '`[^`]+`'))
-        $plainProse = [regex]::Replace($noFrontmatter, '`[^`]+`', ' word ')
-        $plainProse = [regex]::Replace($plainProse, '\[([^\]]+)\]\([^)]+\)', '$1')
-        $words = @([regex]::Matches($plainProse, '\b[A-Za-z0-9_]+\b'))
-        if ($words.Count -ge 40) {
-            $density = ($codeSpans.Count / $words.Count) * 100.0
-            if ($density -gt 15.0) {
-                $errors.Add(("{0}: inline code span density {1:F1}/100 prose words exceeds 15 ({2} spans / {3} words)" -f $mf.Rel, $density, $codeSpans.Count, $words.Count))
+
+        if (-not $CheckRelativeLinksOnly) {
+            foreach ($tok in $extraTokens) {
+                if ($mf.Text.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $errors.Add("$($mf.Rel): contains forbidden token '$tok'")
+                }
+            }
+
+            if ($mf.Text -match $userPathPattern) {
+                $errors.Add("$($mf.Rel): contains hardcoded machine user path '$($Matches[0])'")
+            }
+            if ($mf.Text -match $timingClaimPattern) {
+                $errors.Add("$($mf.Rel): contains stale runtime timing claim '$($Matches[0])'")
+            }
+
+            $codeSpans = @([regex]::Matches($noFrontmatter, '`[^`]+`'))
+            $plainProse = [regex]::Replace($noFrontmatter, '`[^`]+`', ' word ')
+            $plainProse = [regex]::Replace($plainProse, '\[([^\]]+)\]\([^)]+\)', '$1')
+            $words = @([regex]::Matches($plainProse, '\b[A-Za-z0-9_]+\b'))
+            if ($words.Count -ge 40) {
+                $density = ($codeSpans.Count / $words.Count) * 100.0
+                if ($density -gt 15.0) {
+                    $errors.Add(("{0}: inline code span density {1:F1}/100 prose words exceeds 15 ({2} spans / {3} words)" -f $mf.Rel, $density, $codeSpans.Count, $words.Count))
+                }
             }
         }
 
         # Verify relative links inside non-code markdown
         $noInlineCode = [regex]::Replace($noFrontmatter, '`[^`]+`', ' ')
         $mdDir = [System.IO.Path]::GetDirectoryName($mf.FullName)
-        foreach ($lm in [regex]::Matches($noInlineCode, '!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')) {
-            $rawTarget = $lm.Groups[1].Value.Trim()
+        foreach ($lm in [regex]::Matches($noInlineCode, '!?\[[^\]]*\]\((?:<([^>\r\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)')) {
+            $rawTarget = if ($lm.Groups[1].Success) { $lm.Groups[1].Value.Trim() } else { $lm.Groups[2].Value.Trim() }
             if ([string]::IsNullOrWhiteSpace($rawTarget)) { continue }
-            if ($rawTarget.StartsWith('#') -or $rawTarget -match '^(?:https?|mailto|file|data):') { continue }
-            if ($rawTarget.StartsWith('<') -and $rawTarget.EndsWith('>')) { continue }
+            if ($rawTarget.StartsWith('#') -or $rawTarget -match '^(?:https?|mailto|file|data|sidecar):') { continue }
             $pathOnly = ($rawTarget -split '[?#]', 2)[0]
             if ([string]::IsNullOrWhiteSpace($pathOnly)) { continue }
-            $decoded = [System.Uri]::UnescapeDataString($pathOnly) -replace '/', '\'
-            $resolvedTarget = [System.IO.Path]::GetFullPath((Join-Path $mdDir $decoded))
+            $decoded = $null
+            $resolvedTarget = $null
+            try {
+                $decoded = [System.Uri]::UnescapeDataString($pathOnly) -replace '/', '\'
+                if ([System.IO.Path]::IsPathRooted($decoded)) {
+                    $errors.Add("$($mf.Rel): relative link '$rawTarget' escapes bundle root '$resolvedRoot'")
+                    continue
+                }
+                $resolvedTarget = [System.IO.Path]::GetFullPath((Join-Path $mdDir $decoded))
+            }
+            catch {
+                $errors.Add("$($mf.Rel): invalid relative link '$rawTarget' ($($_.Exception.Message))")
+                continue
+            }
+            $inRoot = $resolvedTarget.Equals($resolvedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $resolvedTarget.StartsWith($resolvedRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $inRoot) {
+                $errors.Add("$($mf.Rel): relative link '$rawTarget' escapes bundle root '$resolvedRoot'")
+                continue
+            }
             if (-not ([System.IO.File]::Exists($resolvedTarget) -or [System.IO.Directory]::Exists($resolvedTarget))) {
                 $errors.Add("$($mf.Rel): broken relative link '$rawTarget'")
             }
         }
     }
 
-    if ($RequireReadmeSkeleton -or $hasPluginJson) {
+    if (-not $CheckRelativeLinksOnly -and ($RequireReadmeSkeleton -or $hasPluginJson)) {
         $readmeEntry = $mdFiles | Where-Object { $_.Rel -ieq 'README.md' } | Select-Object -First 1
         if ($null -eq $readmeEntry) {
             $errors.Add('Missing README.md')

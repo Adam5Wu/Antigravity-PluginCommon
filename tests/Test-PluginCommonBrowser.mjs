@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildClassicUiBundle } from '../js/classicUiBundle.mjs';
 
 import {
+  HOST_THEME_PALETTES,
   createEnvGuard,
   launchBrowser,
   resolveChromiumExecutable,
@@ -15,6 +16,12 @@ import {
   shouldFailOnMissingBrowser,
   waitUntil,
 } from '../test/headlessBrowser.mjs';
+import {
+  assertValidPngBuffer,
+  capturePanelThemes,
+  composeSideBySidePng,
+  parseScreenshotArgs,
+} from '../test/screenshotHarness.mjs';
 import { Response as MockResponse, SidecarApp as MockSidecarApp } from '../test/mockSidecarSdk.mjs';
 import { registerOrderedTests, runOrderedSubtests } from '../test/orderGuard.mjs';
 
@@ -83,6 +90,69 @@ async function runSidecarParityCheck(label, SidecarAppCtor, ResponseCtor) {
 }
 
 const browserCases = [
+  {
+    name: 'HOST_THEME_PALETTES exports frozen dark and light 11-variable palettes',
+    fn: () => {
+      const expectedKeys = [
+        '--background',
+        '--card',
+        '--foreground',
+        '--secondary-foreground',
+        '--muted-foreground',
+        '--placeholder',
+        '--border',
+        '--card-border',
+        '--primary',
+        '--primary-foreground',
+        '--error',
+      ];
+      assert.equal(Object.isFrozen(HOST_THEME_PALETTES), true);
+      for (const theme of ['dark', 'light']) {
+        const palette = HOST_THEME_PALETTES[theme];
+        assert.equal(Object.isFrozen(palette), true, `${theme} palette must be frozen`);
+        assert.deepEqual(Object.keys(palette).sort(), [...expectedKeys].sort());
+        for (const key of expectedKeys) {
+          assert.equal(typeof palette[key], 'string', `${theme}[${key}] must be a string`);
+          assert.ok(palette[key].trim().length > 0, `${theme}[${key}] must be non-empty`);
+        }
+      }
+    },
+  },
+  {
+    name: 'parseScreenshotArgs parses defaults, flags, inline values, and rejects invalid args',
+    fn: () => {
+      assert.deepEqual(parseScreenshotArgs([]), {
+        checkOnly: false,
+        outDir: '',
+        theme: 'both',
+        scale: 2,
+      });
+      assert.deepEqual(
+        parseScreenshotArgs(['--check', '--out-dir', 'dist/shots', '--theme', 'DARK', '--scale', '1.5']),
+        { checkOnly: true, outDir: 'dist/shots', theme: 'dark', scale: 1.5 }
+      );
+      assert.deepEqual(
+        parseScreenshotArgs(['--out-dir=assets', '--theme=Light', '--scale=3']),
+        { checkOnly: false, outDir: 'assets', theme: 'light', scale: 3 }
+      );
+
+      for (const badArgs of [
+        ['--unknown'],
+        ['positional'],
+        ['--out-dir'],
+        ['--out-dir='],
+        ['--theme', 'sepia'],
+        ['--theme='],
+        ['--scale', '0'],
+        ['--scale', '-2'],
+        ['--scale', 'abc'],
+        ['--scale', '--check'],
+      ]) {
+        assert.throws(() => parseScreenshotArgs(badArgs), Error, `Expected rejection for ${JSON.stringify(badArgs)}`);
+      }
+      assert.throws(() => parseScreenshotArgs('not-an-array'), TypeError);
+    },
+  },
   {
     name: 'mockSidecarSdk matches host sidecar_sdk HTTP and token contract',
     fn: async () => {
@@ -196,7 +266,7 @@ window.addEventListener('message', (ev) => {
   if (ev.data?.type === 'theme-change') {
     const bg = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
     document.documentElement.dataset.themeBg = bg;
-    document.documentElement.dataset.theme = bg === '#1b1b1b' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = bg === ${JSON.stringify(HOST_THEME_PALETTES.dark['--background'])} ? 'dark' : 'light';
   }
 });
 render();
@@ -258,7 +328,10 @@ render();
               await page.setChecked('#chk', true);
               assert.equal(await page.evaluate(() => document.getElementById('chk').checked), true);
               await page.assertThemeAndApiContract({ token: 'browser-tok' });
-              assert.equal(await page.evaluate(() => document.documentElement.dataset.themeBg), '#fafafa');
+              assert.equal(
+                await page.evaluate(() => document.documentElement.dataset.themeBg),
+                HOST_THEME_PALETTES.light['--background']
+              );
 
               // New shared BrowserPage ergonomics: isDisabled, setSelectValue (opacity:0), clickTwoClickArm, waitForHidden, waitForText, waitUntil
               assert.equal(await page.isDisabled('#btn-dis'), true);
@@ -482,6 +555,203 @@ render();
             } finally {
               await page.close();
               await subApp.close();
+            }
+          },
+        },
+        {
+          name: 'setViewport, setTheme, capturePng (fullPage & scrollContainerSelector), capturePanelThemes, and composeSideBySidePng',
+          fn: async () => {
+            const shotApp = new MockSidecarApp();
+            shotApp.page('/doc-scroll', () => new MockResponse(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="/preload.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; background: var(--background, #fff); color: var(--foreground, #000); }
+    .tall-doc { height: 1400px; padding: 12px; box-sizing: border-box; }
+  </style>
+</head>
+<body>
+  <div id="doc-banner" class="tall-doc">Doc Scroll</div>
+  <script src="/theme-listen.js"></script>
+</body>
+</html>`, { contentType: 'text/html; charset=utf-8' }));
+            shotApp.page('/container-scroll', () => new MockResponse(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="/preload.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100vh; overflow: hidden; background: var(--background, #fff); color: var(--foreground, #000); }
+    .shell { display: flex; flex-direction: column; height: 100vh; }
+    .hdr { flex: 0 0 40px; }
+    .scroll-body { flex: 1 1 auto; overflow-y: auto; }
+    .inner-tall { height: 950px; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="hdr">Header</div>
+    <div id="scroll-pane" class="scroll-body">
+      <div id="inner-content" class="inner-tall">Container Scroll</div>
+    </div>
+  </div>
+  <script src="/theme-listen.js"></script>
+</body>
+</html>`, { contentType: 'text/html; charset=utf-8' }));
+            shotApp.page('/theme-listen.js', () => new MockResponse(`
+window.addEventListener('message', (ev) => {
+  if (ev.data?.type === 'theme-change') {
+    const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+  }
+});
+`, { contentType: 'application/javascript; charset=utf-8' }));
+
+            const shotServer = await shotApp.run();
+            const shotPort = shotServer.address().port;
+            const docUrl = `http://127.0.0.1:${shotPort}/doc-scroll?token=browser-tok`;
+            const containerUrl = `http://127.0.0.1:${shotPort}/container-scroll?token=browser-tok`;
+
+            const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-shot-test-'));
+            try {
+              // 1. setViewport positional @1x default vs @2x + invalid args, setTheme 11 vars, and fullPage document scroll
+              await browser.withPage('viewport-theme-doc', async (page) => {
+                await assert.rejects(() => page.setViewport(0, 400), RangeError);
+                await assert.rejects(() => page.setViewport(300, 400, { deviceScaleFactor: -1 }), RangeError);
+                await assert.rejects(() => page.setTheme('sepia'), TypeError);
+
+                await page.goto(docUrl);
+                await page.setViewport(320, 480);
+                assert.equal(await page.evaluate(() => window.devicePixelRatio), 1);
+                const shot1x = await page.capturePng();
+                assert.deepEqual(assertValidPngBuffer(shot1x, 'shot1x'), { width: 320, height: 480 });
+
+                await page.setViewport(320, 480, { deviceScaleFactor: 2 });
+                assert.equal(await page.evaluate(() => window.devicePixelRatio), 2);
+                const shot2x = await page.capturePng();
+                assert.deepEqual(assertValidPngBuffer(shot2x, 'shot2x'), { width: 640, height: 960 });
+
+                for (const theme of ['dark', 'light']) {
+                  await page.setTheme(theme);
+                  const applied = await page.evaluate((keys) => {
+                    const out = {};
+                    for (const k of keys) {
+                      out[k] = document.documentElement.style.getPropertyValue(k).trim();
+                    }
+                    return {
+                      vars: out,
+                      datasetTheme: document.documentElement.dataset.theme,
+                      prefersDark: window.matchMedia('(prefers-color-scheme: dark)').matches,
+                    };
+                  }, Object.keys(HOST_THEME_PALETTES[theme]));
+                  assert.equal(applied.datasetTheme, theme);
+                  assert.equal(applied.prefersDark, theme === 'dark');
+                  assert.deepEqual(applied.vars, HOST_THEME_PALETTES[theme]);
+                }
+
+                await page.evaluate(() => window.scrollTo(0, 300));
+                const fullDocBuf = await page.capturePng({ fullPage: true });
+                const fullDocDims = assertValidPngBuffer(fullDocBuf, 'fullDoc');
+                assert.equal(fullDocDims.width, 640);
+                assert.equal(fullDocDims.height, 2800);
+                // Viewport height restored after fullPage capture
+                assert.equal(await page.evaluate(() => window.innerHeight), 480);
+                await page.assertClean();
+              });
+
+              // 2. scrollContainerSelector on 100vh; overflow: hidden fixture + viewport restore
+              await browser.withPage('container-scroll', async (page) => {
+                await page.goto(containerUrl);
+                await page.setViewport(360, 500, { deviceScaleFactor: 2 });
+                await page.evaluate(() => {
+                  document.getElementById('scroll-pane').scrollTop = 250;
+                });
+                await assert.rejects(
+                  () => page.capturePng({ fullPage: true, scrollContainerSelector: '#missing-pane' }),
+                  /scrollContainerSelector not found/
+                );
+                const containerBuf = await page.capturePng({
+                  fullPage: true,
+                  scrollContainerSelector: '#scroll-pane',
+                });
+                const containerDims = assertValidPngBuffer(containerBuf, 'containerFull');
+                assert.equal(containerDims.width, 720);
+                // Header (40px) + inner-tall (950px) = 990px @2x = 1980px
+                assert.equal(containerDims.height, 1980);
+                assert.equal(await page.evaluate(() => document.getElementById('scroll-pane').scrollTop), 0);
+                assert.equal(await page.evaluate(() => window.innerHeight), 500);
+                await page.assertClean();
+              });
+
+              // 3. capturePanelThemes checkOnly: true zero-file-write guarantee + composeSideBySidePng exact dimensions
+              const dryRunDir = path.join(tmpOut, 'never-created-dir');
+              const dryDarkPath = path.join(dryRunDir, 'panel-dark.png');
+              const dryLightPath = path.join(dryRunDir, 'panel-light.png');
+              const seenHooks = [];
+              const dryShots = await capturePanelThemes({
+                browser,
+                url: containerUrl,
+                outDark: dryDarkPath,
+                outLight: dryLightPath,
+                width: 340,
+                minHeight: 420,
+                deviceScaleFactor: 2,
+                fullPage: true,
+                scrollContainerSelector: '#scroll-pane',
+                checkOnly: true,
+                setupPage: async () => { seenHooks.push('setup'); },
+                beforeThemeCapture: async (_page, theme) => { seenHooks.push(`before:${theme}`); },
+                assertDom: async (_page, theme) => { seenHooks.push(`dom:${theme}`); },
+              });
+              assert.deepEqual(seenHooks, ['setup', 'before:dark', 'dom:dark', 'before:light', 'dom:light']);
+              assert.equal(fs.existsSync(dryRunDir), false, 'checkOnly: true must not create output directory');
+              assert.equal(fs.existsSync(dryDarkPath), false, 'checkOnly: true must not write dark PNG');
+              assert.equal(fs.existsSync(dryLightPath), false, 'checkOnly: true must not write light PNG');
+              const leftDims = assertValidPngBuffer(dryShots.darkBuffer, 'dryDark');
+              const rightDims = assertValidPngBuffer(dryShots.lightBuffer, 'dryLight');
+
+              const dryComposePath = path.join(dryRunDir, 'panel-side-by-side.png');
+              const composedDryBuf = await composeSideBySidePng({
+                browser,
+                leftPngBuffer: dryShots.darkBuffer,
+                rightPngBuffer: dryShots.lightBuffer,
+                gapPx: 24,
+                padPx: 20,
+                outPath: dryComposePath,
+                checkOnly: true,
+              });
+              assert.equal(fs.existsSync(dryRunDir), false, 'composeSideBySidePng checkOnly: true must write zero files');
+              const compDims = assertValidPngBuffer(composedDryBuf, 'composedDry');
+              assert.deepEqual(compDims, {
+                width: leftDims.width + rightDims.width + 24 + 2 * 20,
+                height: Math.max(leftDims.height, rightDims.height) + 2 * 20,
+              });
+
+              // Verify non-checkOnly writes files cleanly
+              const realOutDir = path.join(tmpOut, 'written');
+              const realComposePath = path.join(realOutDir, 'composed.png');
+              await composeSideBySidePng({
+                browser,
+                leftPngBuffer: dryShots.darkBuffer,
+                rightPngBuffer: dryShots.lightBuffer,
+                gapPx: 10,
+                padPx: 8,
+                outPath: realComposePath,
+                checkOnly: false,
+              });
+              assert.equal(fs.existsSync(realComposePath), true);
+              assert.deepEqual(
+                assertValidPngBuffer(fs.readFileSync(realComposePath), 'writtenComposed'),
+                {
+                  width: leftDims.width + rightDims.width + 10 + 2 * 8,
+                  height: Math.max(leftDims.height, rightDims.height) + 2 * 8,
+                }
+              );
+            } finally {
+              fs.rmSync(tmpOut, { recursive: true, force: true });
+              await shotApp.close();
             }
           },
         },

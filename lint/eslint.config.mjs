@@ -69,6 +69,7 @@ const BROWSER_TEST_GLOBALS = {
   Element: 'readonly',
   HTMLInputElement: 'readonly',
   HTMLTextAreaElement: 'readonly',
+  Image: 'readonly',
   getComputedStyle: 'readonly',
 };
 
@@ -88,8 +89,10 @@ export function createPluginEslintConfig({
   browserFiles = ['**/ui/*.js', '**/app.js'],
   browserTestFiles = [
     '**/test/headlessBrowser.mjs',
+    '**/test/screenshotHarness.mjs',
     '**/tests/*Browser*.mjs',
     '**/tests/test_browser_ui*.mjs',
+    '**/scripts/screenshots/*.mjs',
   ],
   ignores = ['**/node_modules/**', '**/dist/**', '**/shared/**'],
 } = {}) {
@@ -130,6 +133,10 @@ export function createPluginEslintConfig({
 export default createPluginEslintConfig({
   nodeFiles: ['js/**/*.mjs', 'lint/**/*.mjs', 'test/**/*.mjs', 'tests/**/*.mjs'],
   browserFiles: ['ui/**/*.js', 'test/mockSidecarPreload.js'],
-  browserTestFiles: ['test/headlessBrowser.mjs', 'tests/Test-PluginCommonBrowser.mjs'],
+  browserTestFiles: [
+    'test/headlessBrowser.mjs',
+    'test/screenshotHarness.mjs',
+    'tests/Test-PluginCommonBrowser.mjs',
+  ],
   ignores: ['**/node_modules/**', '**/dist/**'],
 });

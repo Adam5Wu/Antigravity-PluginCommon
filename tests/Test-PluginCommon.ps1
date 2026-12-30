@@ -223,6 +223,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\dataDir.mjs'), 'export const x = 1;', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\classicUiBundle.mjs'), 'export function buildClassicUiBundle() {}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ui\twoClickArm.js'), 'export class TwoClickArmController {}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ui\themeTokens.css'), ":root { --agy-bg: #f7f7f8; }`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\__init__.py'), '', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\py\antigravity_common\data_dir.py'), 'def f(): pass', $utf8NoBom)
 
@@ -257,6 +258,7 @@ try {
             Assert-True ($names -contains 'shared/js/dataDir.mjs') 'shared runtime JS included'
             Assert-True ($names -contains 'shared/js/classicUiBundle.mjs') 'shared classicUiBundle.mjs runtime JS included'
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
+            Assert-True ($names -contains 'shared/ui/themeTokens.css') 'shared/ui/themeTokens.css bundled unconditionally'
             Assert-True (-not ($names -contains 'TODO.md')) 'TODO.md excluded by default'
             Assert-True (-not ($names -contains 'shared/ps/TestRamScratch.ps1')) 'shared/ps/TestRamScratch.ps1 excluded by default'
             Assert-True (-not ($names -contains 'shared/py/antigravity_common/data_dir.py')) 'shared/py/*.py excluded by default'
@@ -558,7 +560,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'plugin.json'), '{"id":"mini","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\package.json'), '{"name":"demo","type":"module","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{},"ui_config":{"views":[{"entrypoint":"SIDECAR_UI_ENTRYPOINT_AUX_PANE"}]}}', $utf8NoBom)
-        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md).`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md) or [Panel](sidecar://cached-ram-build/manager/).`n", $utf8NoBom)
         $goodReadme = @(
             '# Mini',
             '## Overview', 'Clean overview text.',
@@ -621,6 +623,50 @@ try {
         Assert-True ($badRes.Output -match 'forbidden token') 'ExtraForbiddenDocTokens detected'
         Assert-True ($badRes.Output -match 'stale runtime timing claim') 'Stale timing claim detected'
         [System.IO.File]::Delete($badMd)
+
+        # -CheckRelativeLinksOnly: root containment, sidecar://, missing, rooted, malformed, non-markdown ignored
+        $bundleLinksRoot = Join-Path $tempRoot 'bundle_rel_links'
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $bundleLinksRoot 'docs'))
+        $outsideFile = Join-Path $tempRoot 'outside.md'
+        [System.IO.File]::WriteAllText($outsideFile, "# External sibling`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $bundleLinksRoot 'docs\ARCH.md'), "# Arch`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $bundleLinksRoot 'path with spaces.md'), "# Spaces`n", $utf8NoBom)
+        # Non-markdown violations (no-BOM .ps1, corrupt .json) + missing README skeleton + machine path must be ignored in -CheckRelativeLinksOnly
+        [System.IO.File]::WriteAllText((Join-Path $bundleLinksRoot 'nobom.ps1'), "Write-Host 'hi'`r`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $bundleLinksRoot 'broken.json'), '{not-json', $utf8NoBom)
+        [System.IO.File]::WriteAllText(
+            (Join-Path $bundleLinksRoot 'README.md'),
+            "# Bundle`nSee [arch](docs/ARCH.md), [ok](<path with spaces.md>), [panel](sidecar://cached-ram-build/manager/), and [sc](<sidecar://cached-ram-build/manager/>).`nPath C:\Users\someone\repo ignored.`n",
+            $utf8NoBom
+        )
+
+        $relOkRes = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot               = $bundleLinksRoot
+            CheckRelativeLinksOnly = $true
+            Quiet                  = $true
+        }
+        Assert-Equal $relOkRes.ExitCode 0 ("-CheckRelativeLinksOnly should pass valid links, angle-bracket links, sidecar://, and non-md violations: $($relOkRes.Output)")
+
+        foreach ($linkFailCase in @(
+            @{ Name = 'missing link'; RelPath = 'docs\CASE.md'; Md = "# Missing`nSee [missing](docs/nope.md).`n"; Pattern = 'broken relative link' },
+            @{ Name = 'root escape'; RelPath = 'docs\CASE.md'; Md = "# Escape`nSee [outside](../../outside.md).`n"; Pattern = 'escapes bundle root' },
+            @{ Name = 'rooted path'; RelPath = 'docs\CASE.md'; Md = "# Rooted`nSee [etc](/etc/passwd).`n"; Pattern = 'escapes bundle root' },
+            @{ Name = 'malformed link'; RelPath = 'docs\CASE.md'; Md = "# BadUri`nSee [bad](docs/bad<file>.md).`n"; Pattern = 'invalid relative link' },
+            @{ Name = 'angle missing with spaces'; RelPath = 'docs\CASE.md'; Md = "# AngleMissing`nSee [m](<missing with spaces.md>).`n"; Pattern = 'broken relative link' },
+            @{ Name = 'angle root escape'; RelPath = 'CASE_ROOT.md'; Md = "# AngleEscape`nSee [e](<../outside.md>).`n"; Pattern = 'escapes bundle root' },
+            @{ Name = 'angle nope'; RelPath = 'docs\CASE.md'; Md = "# AngleNope`nSee [n](<nope.md>).`n"; Pattern = 'broken relative link' }
+        )) {
+            $caseMd = Join-Path $bundleLinksRoot $linkFailCase.RelPath
+            [System.IO.File]::WriteAllText($caseMd, $linkFailCase.Md, $utf8NoBom)
+            $caseRes = & $invokeIsolatedPsScript $gateScript @{
+                RepoRoot               = $bundleLinksRoot
+                CheckRelativeLinksOnly = $true
+                Quiet                  = $true
+            }
+            Assert-True ($caseRes.ExitCode -ne 0) "-CheckRelativeLinksOnly must fail for $($linkFailCase.Name)"
+            Assert-True ($caseRes.Output -match $linkFailCase.Pattern) "Expected pattern '$($linkFailCase.Pattern)' for $($linkFailCase.Name), got: $($caseRes.Output)"
+            [System.IO.File]::Delete($caseMd)
+        }
     }
 
     Register-TestCase 'Invoke-PluginLint.ps1 & TestRunnerCore.ps1: lint driver and PASS/FAIL/SKIP suite matrix' {
