@@ -11,47 +11,10 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
+. (Join-Path $repoRoot 'test\TestAssertions.ps1')
 . (Join-Path $repoRoot 'test\TestRunnerCore.ps1')
 
-$script:Passed = 0
-$script:Failed = 0
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw "Assertion failed: $Message"
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "Assertion failed ($Message): expected '$Expected', got '$Actual'."
-    }
-}
-
-function Invoke-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    try {
-        & $Body
-        $script:Passed++
-        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
-    }
-    catch {
-        $script:Failed++
-        Write-Host ("  [FAIL] {0}: {1}" -f $Name, $_.Exception.Message) -ForegroundColor Red
-    }
-}
-
-function Register-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    $script:RegisteredCases.Add([pscustomobject]@{
-        Name = $Name
-        Body = $Body
-    })
-}
-
-$script:RegisteredCases = New-Object System.Collections.Generic.List[object]
+Initialize-TestSuiteState
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pc_ps_crash_' + [Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tempRoot)
@@ -99,10 +62,7 @@ try {
         Assert-True ($pidRec -ne $pid9 -and $pidRec -ne $pid0) 'S_RecoverCrash ran on a fresh worker PID'
     }
 
-    Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommonRunnerCrash' -InvokeCase {
-        param($caseItem)
-        Invoke-TestCase -Name $caseItem.Name -Body $caseItem.Body
-    }
+    Invoke-RegisteredTestCases -Salt 'Test-PluginCommonRunnerCrash'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {
@@ -110,8 +70,4 @@ finally {
     }
 }
 
-Write-Host ''
-Write-Host ("Test-PluginCommonRunnerCrash.ps1: {0} passed, {1} failed." -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
-if ($script:Failed -gt 0) {
-    exit 1
-}
+Complete-TestSuite -SuiteName 'Test-PluginCommonRunnerCrash.ps1'

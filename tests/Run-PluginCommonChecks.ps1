@@ -29,7 +29,10 @@ param(
     [Nullable[int]]$OrderSeed = $null,
 
     [Parameter(Mandatory = $false)]
-    [switch]$NoRamTemp
+    [switch]$NoRamTemp,
+
+    [Parameter(Mandatory = $false)]
+    [int]$MaxWorkers = 0
 )
 
 Set-StrictMode -Version Latest
@@ -40,7 +43,6 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 $psExe = Join-Path $PSHOME 'powershell.exe'
 $encodingScript = Join-Path $repoRoot 'test\Invoke-RepoEncodingAndDocsCheck.ps1'
-$lintScript = Join-Path $repoRoot 'test\Invoke-PluginLint.ps1'
 
 $suites = @(
     [pscustomobject]@{
@@ -113,25 +115,8 @@ $suites = @(
         Kind       = 'custom'
         FilePath   = $psExe
         Arguments  = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $encodingScript, '-RepoRoot', $repoRoot, '-IncludeShared')
+        UsesNode   = $true
         Weight     = 10
-        CiSafe     = $true
-    },
-    [pscustomobject]@{
-        Name       = 'Lint'
-        Kind       = 'custom'
-        FilePath   = $psExe
-        Arguments  = @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $lintScript,
-            '-RepoRoot', $repoRoot,
-            '-PsPaths', 'ps,test,tests',
-            '-EslintTargets', 'js,ui,test,tests',
-            '-HasPython',
-            '-PythonPaths', 'py,test,tests',
-            '-IncludeShared',
-            '-AllowMissingTools'
-        )
-        SerialOnly = $true
-        Weight     = 5
         CiSafe     = $true
     }
 )
@@ -150,6 +135,7 @@ $runOut = Invoke-AgyTestSuiteMatrix `
     -JsonReport $JsonReport `
     -QuietPass:$QuietPass `
     -CiOnly:$CiOnly `
+    -MaxWorkers $MaxWorkers `
     -OrderSalt 'Run-PluginCommonChecks'
 
 if ($runOut.Summary.TotalFailed -gt 0) {

@@ -1343,6 +1343,14 @@ export async function launchBrowser({
       };
       return page;
     },
+    async withPage(artifactName, fn, pageOpts = {}) {
+      const page = await this.newPage(pageOpts);
+      try {
+        return await runWithFailureArtifacts(page, artifactName, () => fn(page));
+      } finally {
+        await page.close();
+      }
+    },
     async close() {
       if (closed) return;
       closed = true;

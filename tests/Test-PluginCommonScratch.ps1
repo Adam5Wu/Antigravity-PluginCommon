@@ -12,45 +12,9 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
 . (Join-Path $repoRoot 'ps\TestRamScratch.ps1')
-. (Join-Path $repoRoot 'test\TestOrder.ps1')
+. (Join-Path $repoRoot 'test\TestAssertions.ps1')
 
-$script:Passed = 0
-$script:Failed = 0
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw "Assertion failed: $Message"
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "Assertion failed ($Message): expected '$Expected', got '$Actual'."
-    }
-}
-
-function Invoke-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    try {
-        & $Body
-        $script:Passed++
-        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
-    }
-    catch {
-        $script:Failed++
-        Write-Host ("  [FAIL] {0}: {1}" -f $Name, $_.Exception.Message) -ForegroundColor Red
-    }
-}
-
-function Register-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    $script:RegisteredCases.Add([pscustomobject]@{
-        Name = $Name
-        Body = $Body
-    })
-}
+Initialize-TestSuiteState
 
 function New-MockSubstDrive {
     param([Parameter(Mandatory = $true)][string]$TargetDir)
@@ -72,8 +36,6 @@ function Remove-MockSubstDrive {
         try { & subst.exe "${DriveLetter}:" /d 2>$null | Out-Null } catch {}
     }
 }
-
-$script:RegisteredCases = New-Object System.Collections.Generic.List[object]
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pc_ps_scratch_' + [Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tempRoot)
@@ -672,6 +634,22 @@ try {
         $missingCfg = Join-Path $tempRoot 'missing_pct_cfg.json'
         Assert-Equal (Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $missingCfg -DefaultPct 16) 16 'Read-AgyTestLowSpaceWarnPctFromConfigFile forwards DefaultPct'
 
+        $pctFileDir = Join-Path $tempRoot 'read_pct_files'
+        [void][System.IO.Directory]::CreateDirectory($pctFileDir)
+        $utf8NoBomCfg = New-Object System.Text.UTF8Encoding($false)
+
+        $validPctFile = Join-Path $pctFileDir 'valid_15.json'
+        [System.IO.File]::WriteAllText($validPctFile, '{"build":{"lowSpaceWarnPct":15}}', $utf8NoBomCfg)
+        Assert-Equal (Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $validPctFile -DefaultPct 10) 15 'Read-AgyTestLowSpaceWarnPctFromConfigFile reads valid lowSpaceWarnPct 15'
+
+        $oobPctFile = Join-Path $pctFileDir 'oob_50.json'
+        [System.IO.File]::WriteAllText($oobPctFile, '{"build":{"lowSpaceWarnPct":50}}', $utf8NoBomCfg)
+        Assert-Equal (Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $oobPctFile -DefaultPct 12) 12 'Read-AgyTestLowSpaceWarnPctFromConfigFile falls back on out-of-range 50'
+
+        $corruptPctFile = Join-Path $pctFileDir 'corrupt.json'
+        [System.IO.File]::WriteAllText($corruptPctFile, '{not-valid-json', $utf8NoBomCfg)
+        Assert-Equal (Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $corruptPctFile -DefaultPct 14) 14 'Read-AgyTestLowSpaceWarnPctFromConfigFile falls back on corrupt JSON'
+
         # 2. Send-AgyCrbIpcNotify fail-closed paths & live HTTP delivery
         $ipcDir = Join-Path $tempRoot 'ipc_notify'
         [void][System.IO.Directory]::CreateDirectory($ipcDir)
@@ -777,10 +755,7 @@ try {
         Assert-Equal $wrapPayload.state 'idle' 'Wrapper forwards state'
     }
 
-    Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommonScratch' -InvokeCase {
-        param($caseItem)
-        Invoke-TestCase -Name $caseItem.Name -Body $caseItem.Body
-    }
+    Invoke-RegisteredTestCases -Salt 'Test-PluginCommonScratch'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {
@@ -788,8 +763,4 @@ finally {
     }
 }
 
-Write-Host ''
-Write-Host ("Test-PluginCommonScratch.ps1: {0} passed, {1} failed." -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
-if ($script:Failed -gt 0) {
-    exit 1
-}
+Complete-TestSuite -SuiteName 'Test-PluginCommonScratch.ps1'

@@ -5,6 +5,12 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Shared PowerShell test assertion and fail-closed ordered execution module `test/TestAssertions.ps1` (Initialize-TestSuiteState, Assert-True, Assert-Equal, Assert-Throws, Register-TestCase, Invoke-TestCase, Invoke-RegisteredTestCases, Complete-TestSuite) adopted across all PluginCommon PowerShell suites.
+- Scoped browser page lifecycle helper browser.withPage in `test/headlessBrowser.mjs` with automatic failure-artifact capture and cleanup.
+- Optional clock-injection parameter on TwoClickArmController in `ui/twoClickArm.js` for deterministic fake-clock tests without real timer sleeps.
+- Shared ESLint discovery, Python module candidate discovery, and native argument quoting helpers in `test/TestCliResolvers.ps1`.
+- Explicit concurrency parameter on `tests/Run-PluginCommonChecks.ps1` and explicit Node opt-in across script types in `test/TestRunnerCore.ps1`.
+- Unconditional JsonPayload return property on Write-PerfBudgetSummary in `test/TestPerfBudget.ps1` and removal of dead tracker helpers.
 - Shared browser UI modules `ui/sidecarClient.js` (apiFetch, apiJson, apiPostJson, apiPost) and `ui/themeSync.js` (syncThemeScheme, observeThemeScheme, initThemeSync with WeakMap-scoped document probes).
 - Classic UI module bundler `js/classicUiBundle.mjs` (buildClassicUiBundle, createClassicUiBundleServer) with allowed-root realpath containment, module transform diagnostics, plugin scheme guardrails, and cached per-module mtime tracking.
 - Shared sidecar SDK and route helpers loadSidecarSdk, constructSidecarApp, readSidecarVersion (with configurable version prefix), injectSidecarVersion, registerClassicUiRoutes, and the onServer lifecycle hook in `js/sidecarBootstrap.mjs`.
@@ -18,6 +24,9 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 - Explicit workflow inputs extra_forbidden_doc_tokens on `plugin-ci.yml` and `plugin-release.yml`, plus shared_include on `plugin-release.yml`.
 
 ### Changed
+- Standardized GitHub-only linting by removing the local Lint sub-suite from `tests/Run-PluginCommonChecks.ps1`, migrating `ci.yml` to invoke `test/Invoke-PluginLint.ps1` directly, and hardening package tool installs in `test/Invoke-PluginLint.ps1` against Windows PowerShell 5.1 stderr errors.
+- Updated `test/TestRunnerCore.ps1` to pre-order equal-weight parallel suites before weight-descending dispatch, gate once-per-run environment probing with restoration in finally, and reuse Get-OrderCasePropertyValue.
+- Updated `TESTING_STANDARDS.md` and `README.md` to codify GitHub-only linting, the targeted local testing policy (at most half of modules plus affected non-CI-safe suites), aligned runner flags, shared assertion helpers, browser.withPage, clock injection, and Elevated Execution's dual-granularity JSON report schema.
 - Breaking: replaced CRB-specific error properties (trust, resolutionPlan, migrationPlan, state) on `ui/sidecarClient.js` apiJson errors with a domain-agnostic data property (`err.data`) targeting v2.0.0.
 - Breaking: updated `js/elevatedClient.mjs` to emit IPC protocolVersion 2, omit the script field for FilePath requests, align ELEVATED_EXIT_CODES (including 1223 UAC_CANCELLED), delegate readRuntime through inspectElevatedRuntime, and fail closed with exit code 1203 when an SSE stream ends without an outcome or done event.
 - Updated `js/sidecarBootstrap.mjs` createSidecarApp.start to support registerSignalHandlers opt-out and guarantee signal detachment, onShutdown/cleanup execution when onStart ran, and app stop/close cleanup on startup errors.
@@ -37,6 +46,7 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 - Fixed `test/Invoke-PluginLint.ps1` ConvertTo-TokenArray single-element array wrapping and stabilized eslint probe discovery.
 - Hardened `test/headlessBrowser.mjs` against navigation rejections, WebSocket send exceptions, leftover user data directories on startup failure, duplicate wait/select helpers, and colliding failure artifact filenames, while adding an armedClass option to clickTwoClickArm.
 - Updated `tests/Test-PluginCommonBrowser.mjs` to decode host loader URIs with fileURLToPath so paths containing spaces resolve cleanly.
+- Fixed single-quote escaping on hung PID file paths in `tests/Test-PluginCommonRunnerTimeout.ps1` and expanded unit and regression coverage across PowerShell, JavaScript, and browser UI suites (equal-weight ordering and env propagation, module cache slots, stdin redirection gating, gated env probing, single-suite StrictMode filtering, fsSafeDelete, TwoClickArmController clock injection, browser.withPage, perf-budget boundaries, CiOnly filtering, and guarded PSScriptAnalyzer probes).
 - Fixed `test/test_order.py` duplicate configurator definitions, normalized test identifiers across file and module invocations, and applied ordering across multi-target suites.
 
 ---

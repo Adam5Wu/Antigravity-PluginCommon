@@ -6,6 +6,7 @@ export class TwoClickArmController {
     ttlMs = 1500,
     guardMs = 250,
     tickIntervalMs = 50,
+    now = () => Date.now(),
     onArm = null,
     onConfirm = null,
     onExpire = null,
@@ -18,6 +19,7 @@ export class TwoClickArmController {
       Number.isFinite(Number(tickIntervalMs)) && Number(tickIntervalMs) >= 16
         ? Math.trunc(Number(tickIntervalMs))
         : 50;
+    this._now = typeof now === 'function' ? now : () => Date.now();
     this._onArm = typeof onArm === 'function' ? onArm : null;
     this._onConfirm = typeof onConfirm === 'function' ? onConfirm : null;
     this._onExpire = typeof onExpire === 'function' ? onExpire : null;
@@ -64,7 +66,7 @@ export class TwoClickArmController {
 
     const slot = {
       key,
-      armedAt: Date.now(),
+      armedAt: this._now(),
       ttlMs: effTtl,
       guardMs: effGuard,
       payload: payload === undefined ? null : payload,
@@ -82,7 +84,7 @@ export class TwoClickArmController {
       slot.tickTimer = setInterval(() => {
         const current = this._slots.get(key);
         if (!current) return;
-        const elapsed = Date.now() - current.armedAt;
+        const elapsed = this._now() - current.armedAt;
         const ratio = Math.max(0, Math.min(1, 1 - elapsed / current.ttlMs));
         this._onTick(key, ratio, this._makeContext(current));
       }, this._tickIntervalMs);
@@ -119,7 +121,7 @@ export class TwoClickArmController {
       return this.arm(key, { ttlMs, guardMs, payload });
     }
 
-    const elapsed = Date.now() - slot.armedAt;
+    const elapsed = this._now() - slot.armedAt;
     if (elapsed < slot.guardMs) {
       return 'guarded';
     }

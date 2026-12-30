@@ -44,7 +44,9 @@ import {
   writeJsonAtomicSync,
 } from '../js/fsAtomic.mjs';
 import {
+  deleteDirectorySafe,
   deleteDirectorySafeSync,
+  emptyDirectoryReparseSafe,
   emptyDirectoryReparseSafeSync,
 } from '../js/fsSafeDelete.mjs';
 import {
@@ -576,8 +578,8 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'fsSafeDelete: unlinks NTFS junctions without traversing target',
-    fn: () => {
+    name: 'fsSafeDelete: unlinks NTFS junctions, async API, unsafe paths, and emptyDirectoryReparseSafeSync options',
+    fn: async () => {
   const tmpRoot = makeTempDir('pc_fs_');
   try {
     const targetDir = path.join(tmpRoot, 'target');
@@ -601,10 +603,126 @@ const jsUnitCases = [
     assert.equal(fs.readdirSync(container).length, 0);
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
 
-    assert.throws(() => deleteDirectorySafeSync('C:\\'));
-    assert.throws(() => deleteDirectorySafeSync(''));
+    // excludeNames (case-insensitive) + async emptyDirectoryReparseSafe / deleteDirectorySafe
+    const asyncContainer = path.join(tmpRoot, 'async_container');
+    fs.mkdirSync(path.join(asyncContainer, 'keep_dir'), { recursive: true });
+    fs.writeFileSync(path.join(asyncContainer, 'keep_dir', 'saved.txt'), 'ok');
+    fs.writeFileSync(path.join(asyncContainer, 'drop.txt'), 'bye');
+    const asyncJunc = path.join(asyncContainer, 'async_junc');
+    if (process.platform === 'win32') {
+      fs.symlinkSync(targetDir, asyncJunc, 'junction');
+    } else {
+      fs.symlinkSync(targetDir, asyncJunc);
+    }
+    const emptied = await emptyDirectoryReparseSafe(asyncContainer, { excludeNames: ['KEEP_DIR'] });
+    assert.equal(emptied, true);
+    assert.equal(fs.existsSync(path.join(asyncContainer, 'keep_dir', 'saved.txt')), true);
+    assert.equal(fs.existsSync(path.join(asyncContainer, 'drop.txt')), false);
+    assert.equal(fs.existsSync(asyncJunc), false);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+    assert.equal(await deleteDirectorySafe(asyncContainer), true);
+    assert.equal(fs.existsSync(asyncContainer), false);
+
+    // ensureExists creates missing dir; regular-file refusal vs deleteFile: true
+    const missingDir = path.join(tmpRoot, 'created_missing');
+    assert.equal(emptyDirectoryReparseSafeSync(missingDir, { ensureExists: true }), false);
+    assert.equal(fs.statSync(missingDir).isDirectory(), true);
+
+    const regFile = path.join(tmpRoot, 'regular.txt');
+    fs.writeFileSync(regFile, 'file');
+    assert.throws(() => emptyDirectoryReparseSafeSync(regFile), /regular file/i);
+    assert.equal(emptyDirectoryReparseSafeSync(regFile, { deleteFile: true, ensureExists: true }), true);
+    assert.equal(fs.statSync(regFile).isDirectory(), true);
+
+    // Reparse-root refusal
+    const rootJunc = path.join(tmpRoot, 'root_junc');
+    if (process.platform === 'win32') {
+      fs.symlinkSync(targetDir, rootJunc, 'junction');
+    } else {
+      fs.symlinkSync(targetDir, rootJunc);
+    }
+    assert.throws(() => emptyDirectoryReparseSafeSync(rootJunc), /reparse point/i);
+    assert.equal(deleteDirectorySafeSync(rootJunc), true);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+
+    // Unsafe path rejections: drive roots, empty, UNC, device, volume-GUID, dot segments
+    for (const badPath of [
+      'C:\\',
+      '',
+      '.',
+      '..',
+      './',
+      '../',
+      'C:\\.',
+      'C:\\..',
+      '\\\\server\\share',
+      '\\\\server\\share\\',
+      '\\\\?\\UNC\\server\\share',
+      '\\\\.\\C:\\',
+      '\\\\.\\',
+      '\\\\.\\UNC',
+      '\\\\?\\C:\\',
+      '\\\\?\\',
+      '\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}',
+      '\\\\.\\Volume{12345678-1234-1234-1234-1234567890ab}',
+    ]) {
+      assert.throws(() => deleteDirectorySafeSync(badPath), `deleteDirectorySafeSync must reject ${badPath}`);
+      await assert.rejects(() => deleteDirectorySafe(badPath), `deleteDirectorySafe must reject ${badPath}`);
+    }
   } finally {
     deleteDirectorySafeSync(tmpRoot);
+  }
+    },
+  },
+  {
+    name: 'ui/twoClickArm: deterministic clock injection (now) for guard, expiration, and tick ratio',
+    fn: (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    let fakeNow = 10000;
+    const ticks = [];
+    const events = [];
+    const ctl = new TwoClickArmController({
+      ttlMs: 1000,
+      guardMs: 250,
+      tickIntervalMs: 100,
+      now: () => fakeNow,
+      onArm: (k, ctx) => events.push(['arm', k, ctx.armedAt]),
+      onConfirm: (k, ctx) => events.push(['confirm', k, ctx.armedAt]),
+      onExpire: (k, ctx) => events.push(['expire', k, ctx.armedAt]),
+      onTick: (k, ratio) => ticks.push([k, Number(ratio.toFixed(4))]),
+    });
+
+    assert.equal(ctl.trigger('k1'), 'armed');
+    fakeNow = 10200;
+    t.mock.timers.tick(200);
+    assert.equal(ctl.trigger('k1'), 'guarded');
+
+    fakeNow = 10250;
+    assert.equal(ctl.trigger('k1'), 'confirmed');
+    assert.equal(ctl.isArmed('k1'), false);
+
+    fakeNow = 20000;
+    ctl.arm('scan', { ttlMs: 1000 });
+    fakeNow = 20400;
+    t.mock.timers.tick(400);
+    fakeNow = 21000;
+    t.mock.timers.tick(600);
+    assert.equal(ctl.isArmed('scan'), false);
+
+    assert.deepEqual(events, [
+      ['arm', 'k1', 10000],
+      ['confirm', 'k1', 10000],
+      ['arm', 'scan', 20000],
+      ['expire', 'scan', 20000],
+    ]);
+    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 1));
+    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 0.8));
+    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 0));
+    assert.ok(ticks.some(([k, r]) => k === 'scan' && r === 0.6));
+    assert.ok(ticks.some(([k, r]) => k === 'scan' && r === 0));
+  } finally {
+    t.mock.timers.reset();
   }
     },
   },

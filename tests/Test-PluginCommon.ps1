@@ -17,6 +17,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\Mirror-PluginFiles.ps1')
 . (Join-Path $repoRoot 'test\TestCliResolvers.ps1')
 . (Join-Path $repoRoot 'test\TestOrder.ps1')
+. (Join-Path $repoRoot 'test\TestAssertions.ps1')
 . (Join-Path $repoRoot 'test\TestPerfBudget.ps1')
 . (Join-Path $repoRoot 'test\TestRunnerCore.ps1')
 
@@ -24,45 +25,7 @@ $buildScript = Join-Path $repoRoot 'ps\Build-PluginRelease.ps1'
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$script:Passed = 0
-$script:Failed = 0
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) {
-        throw "Assertion failed: $Message"
-    }
-}
-
-function Assert-Equal {
-    param($Actual, $Expected, [string]$Message)
-    if ($Actual -ne $Expected) {
-        throw "Assertion failed ($Message): expected '$Expected', got '$Actual'."
-    }
-}
-
-function Invoke-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    try {
-        & $Body
-        $script:Passed++
-        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
-    }
-    catch {
-        $script:Failed++
-        Write-Host ("  [FAIL] {0}: {1}" -f $Name, $_.Exception.Message) -ForegroundColor Red
-    }
-}
-
-function Register-TestCase {
-    param([string]$Name, [scriptblock]$Body)
-    $script:RegisteredCases.Add([pscustomobject]@{
-        Name = $Name
-        Body = $Body
-    })
-}
-
-$script:RegisteredCases = New-Object System.Collections.Generic.List[object]
+Initialize-TestSuiteState
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pc_ps_test_' + [Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($tempRoot)
@@ -352,12 +315,16 @@ try {
         Assert-True $threwMismatch 'Version mismatch must throw'
     }
 
-    Register-TestCase 'TestEnvResolvers: AGY_NODE_PATH, SIDECAR_SDK_LOADER, Python & Write-PerfBudgetSummary' {
+    Register-TestCase 'TestCliResolvers & TestPerfBudget: AGY_NODE_PATH, SIDECAR_SDK_LOADER, Python & Write-PerfBudgetSummary' {
         $fakeExe = Join-Path $tempRoot 'fake-agy-node.cmd'
         [System.IO.File]::WriteAllText($fakeExe, '@echo off')
+        $fakeEslintCmd = Join-Path $tempRoot 'fake-eslint.cmd'
+        [System.IO.File]::WriteAllText($fakeEslintCmd, '@echo off')
         $savedAgy = $env:AGY_NODE_PATH
         $savedSdk = $env:SIDECAR_SDK_LOADER
         $savedPy = $env:SERIAL_MONITOR_PYTHON
+        $savedPath = [System.Environment]::GetEnvironmentVariable('PATH', 'Process')
+        $savedRunnerTemp = [System.Environment]::GetEnvironmentVariable('RUNNER_TEMP', 'Process')
         try {
             $env:AGY_NODE_PATH = $fakeExe
             Assert-Equal (Resolve-AgyNodeCommand) $fakeExe 'AGY_NODE_PATH override'
@@ -372,8 +339,31 @@ try {
             [System.IO.File]::WriteAllText($fakePy, 'exe')
             $env:SERIAL_MONITOR_PYTHON = $fakePy
             Assert-Equal (Resolve-PythonToolCommand) $fakePy 'SERIAL_MONITOR_PYTHON override'
+            $pyCands = @(Get-PythonToolCandidates)
+            Assert-True ($pyCands.Count -ge 1 -and $pyCands[0] -eq $fakePy) 'Get-PythonToolCandidates starts with SERIAL_MONITOR_PYTHON'
+
+            # Resolve-EslintCommand explicit, missing -Optional, and missing throw
+            Assert-Equal (Resolve-EslintCommand -EslintPath $fakeEslintCmd) $fakeEslintCmd 'Resolve-EslintCommand explicit EslintPath'
+            $env:PATH = $tempRoot
+            Remove-Item Env:\RUNNER_TEMP -ErrorAction SilentlyContinue
+            Assert-True ($null -eq (Resolve-EslintCommand -Optional)) 'Resolve-EslintCommand -Optional returns null when absent'
+            Assert-Throws { [void](Resolve-EslintCommand) } 'eslint' 'Resolve-EslintCommand throws when missing'
+
+            # Resolve-PythonToolCommand -RequireModule with real Python (if available)
+            Remove-Item Env:\SERIAL_MONITOR_PYTHON -ErrorAction SilentlyContinue
+            $env:PATH = $savedPath
+            $realPy = Resolve-PythonToolCommand -Optional
+            if (-not [string]::IsNullOrWhiteSpace($realPy)) {
+                $withJson = Resolve-PythonToolCommand -RequireModule 'json' -Optional
+                Assert-True (-not [string]::IsNullOrWhiteSpace($withJson)) 'Resolve-PythonToolCommand -RequireModule json resolves real Python'
+                $missingMod = Resolve-PythonToolCommand -RequireModule '__nonexistent_agy_mod_xyz__' -Optional
+                Assert-True ($null -eq $missingMod) 'Resolve-PythonToolCommand -RequireModule nonexistent returns null with -Optional'
+                Assert-Throws { [void](Resolve-PythonToolCommand -RequireModule '__nonexistent_agy_mod_xyz__') } 'Python' 'Resolve-PythonToolCommand -RequireModule throws without -Optional'
+            }
         }
         finally {
+            [System.Environment]::SetEnvironmentVariable('PATH', $savedPath, 'Process')
+            [System.Environment]::SetEnvironmentVariable('RUNNER_TEMP', $savedRunnerTemp, 'Process')
             if ($null -eq $savedAgy) { Remove-Item Env:\AGY_NODE_PATH -ErrorAction SilentlyContinue } else { $env:AGY_NODE_PATH = $savedAgy }
             if ($null -eq $savedSdk) { Remove-Item Env:\SIDECAR_SDK_LOADER -ErrorAction SilentlyContinue } else { $env:SIDECAR_SDK_LOADER = $savedSdk }
             if ($null -eq $savedPy) { Remove-Item Env:\SERIAL_MONITOR_PYTHON -ErrorAction SilentlyContinue } else { $env:SERIAL_MONITOR_PYTHON = $savedPy }
@@ -418,9 +408,41 @@ try {
         $nonExemptSummary = Write-PerfBudgetSummary -Results $nonExemptSuites -TotalElapsedSeconds 200.0 -ParallelWorkers 4 -QuietPass -WarningAction SilentlyContinue
         Assert-True $nonExemptSummary.BudgetBreached 'Parallel utilization <= 85% (500/(200*4)=0.625) does not exempt >180s total time'
         Assert-Equal $nonExemptSummary.ParallelUtilization 0.625 'Parallel utilization 0.625 computed'
+
+        # Exact 0.85 boundary must NOT exempt (strict > 0.85 required)
+        $exactBoundarySuites = 1..17 | ForEach-Object {
+            [pscustomobject]@{ Name = "B_$_"; Status = 'PASS'; ElapsedSeconds = 40.0; Details = 'ok' }
+        }
+        $exactBoundarySummary = Write-PerfBudgetSummary -Results $exactBoundarySuites -TotalElapsedSeconds 200.0 -ParallelWorkers 4 -QuietPass -WarningAction SilentlyContinue
+        Assert-Equal $exactBoundarySummary.ParallelUtilization 0.85 'Exact 0.85 parallel utilization computed'
+        Assert-True $exactBoundarySummary.BudgetBreached 'Exact 0.85 boundary does NOT exempt >180s total time'
+
+        # ParallelWorkers = 1 with >180s must NOT exempt
+        $singleWorkerSuites = 1..4 | ForEach-Object {
+            [pscustomobject]@{ Name = "W1_$_"; Status = 'PASS'; ElapsedSeconds = 46.25; Details = 'ok' }
+        }
+        $singleWorkerSummary = Write-PerfBudgetSummary -Results $singleWorkerSuites -TotalElapsedSeconds 185.0 -ParallelWorkers 1 -QuietPass -WarningAction SilentlyContinue
+        Assert-True ($null -eq $singleWorkerSummary.ParallelUtilization) 'ParallelWorkers=1 reports null ParallelUtilization'
+        Assert-True $singleWorkerSummary.BudgetBreached 'ParallelWorkers=1 >180s breaches budget'
+
+        # Unconditional JsonPayload 14-field verification with and without -JsonReport
+        $expectedJsonKeys = @(
+            'totalElapsedSeconds', 'cumulativeElapsedSeconds', 'parallelWorkers',
+            'parallelUtilization', 'minParallelUtilization', 'totalBudgetSeconds',
+            'suiteBudgetSeconds', 'budgetBreached', 'totalPassed', 'totalFailed',
+            'totalSkipped', 'orderMode', 'orderSeed', 'suites'
+        )
+        foreach ($jpSummary in @($summary, $nonExemptSummary)) {
+            Assert-True ($null -ne $jpSummary.JsonPayload) 'Write-PerfBudgetSummary always returns JsonPayload even without -JsonReport'
+            $actualKeys = @($jpSummary.JsonPayload.Keys)
+            Assert-Equal $actualKeys.Count $expectedJsonKeys.Count 'JsonPayload has exact 14 keys'
+            foreach ($ek in $expectedJsonKeys) {
+                Assert-True ($jpSummary.JsonPayload.Contains($ek)) "JsonPayload contains key '$ek'"
+            }
+        }
     }
 
-    Register-TestCase 'TestEnvResolvers: Resolve-TestOrderConfig, Get-OrderedTestItems & Invoke-OrderedTestCases' {
+    Register-TestCase 'TestOrder: Resolve-TestOrderConfig, Get-OrderedTestItems & Invoke-OrderedTestCases' {
         $savedOrder = [System.Environment]::GetEnvironmentVariable('AGY_TEST_ORDER', 'Process')
         $savedSeed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_SEED', 'Process')
         try {
@@ -761,6 +783,53 @@ try {
         Assert-Equal $matOut.Summary.TotalPassed 1 'Matrix reports 1 PASS'
         Assert-Equal $matOut.Summary.TotalSkipped 1 'Matrix reports 1 SKIP'
         Assert-Equal $matOut.Summary.TotalFailed 1 'Matrix reports 1 FAIL'
+
+        # Resolve-SelectedTestSuites -CiOnly & ForwardCiOnly
+        $ciProbeA = Join-Path $matDir 'CiProbeA.ps1'
+        $ciProbeB = Join-Path $matDir 'CiProbeB.ps1'
+        $ciProbeLocal = Join-Path $matDir 'CiProbeLocal.ps1'
+        [System.IO.File]::WriteAllText($ciProbeA, "exit 0`r`n", $utf8Bom)
+        [System.IO.File]::WriteAllText($ciProbeB, "exit 0`r`n", $utf8Bom)
+        [System.IO.File]::WriteAllText($ciProbeLocal, "exit 0`r`n", $utf8Bom)
+        $ciSuites = @(
+            [pscustomobject]@{ Name = 'CiForward'; Kind = 'ps1'; Path = $ciProbeA; CiSafe = $true; ForwardCiOnly = $true },
+            [pscustomobject]@{ Name = 'CiPlain'; Kind = 'ps1'; Path = $ciProbeB; CiSafe = $true; ForwardCiOnly = $false },
+            [pscustomobject]@{ Name = 'LocalOnly'; Kind = 'ps1'; Path = $ciProbeLocal; CiSafe = $false }
+        )
+        $selectedCi = Resolve-SelectedTestSuites -Suites $ciSuites -CiOnly
+        Assert-Equal $selectedCi.Count 2 'Resolve-SelectedTestSuites -CiOnly filters out CiSafe=$false'
+        Assert-True (@($selectedCi | ForEach-Object { $_.Name }) -notcontains 'LocalOnly') 'LocalOnly excluded under -CiOnly'
+        $specFwd = Resolve-DefaultSuiteLaunchSpec -Suite $ciSuites[0] -RepoRoot $matDir -CiOnly $true
+        $specNoFwd = Resolve-DefaultSuiteLaunchSpec -Suite $ciSuites[1] -RepoRoot $matDir -CiOnly $true
+        Assert-True ($specFwd.Ps1Arguments -contains '-CiOnly') 'ForwardCiOnly=$true forwards -CiOnly when -CiOnly is active'
+        Assert-True (-not ($specNoFwd.Ps1Arguments -contains '-CiOnly')) 'ForwardCiOnly=$false does not forward -CiOnly'
+
+        # Deliberate PSScriptAnalyzer violation probe (guarded when PSScriptAnalyzer is installed)
+        if ($null -ne (Get-Module -ListAvailable -Name 'PSScriptAnalyzer' -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            $psaViolationDir = Join-Path $tempRoot 'psa_violation_probe'
+            [void][System.IO.Directory]::CreateDirectory($psaViolationDir)
+            [System.IO.File]::WriteAllText((Join-Path $psaViolationDir 'bad_alias.ps1'), "gci .`r`n", $utf8Bom)
+            $psPsa = [System.Management.Automation.PowerShell]::Create()
+            try {
+                $null = $psPsa.AddScript({
+                    param($PathToRun, $NamedParams)
+                    $global:LASTEXITCODE = 0
+                    & $PathToRun @NamedParams
+                }).AddArgument($lintScript).AddArgument(@{
+                    RepoRoot          = $psaViolationDir
+                    PsaSettingsPath   = (Join-Path $repoRoot 'lint\PSScriptAnalyzerSettings.psd1')
+                    PsPaths           = @('.')
+                    AllowMissingTools = $true
+                })
+                $null = $psPsa.Invoke()
+                $psaEcVar = $psPsa.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+                $psaEc = if ($null -ne $psaEcVar) { [int]$psaEcVar } else { 0 }
+                Assert-True ($psaEc -ne 0) 'PSScriptAnalyzer deliberate cmdlet alias violation fails Invoke-PluginLint.ps1'
+            }
+            finally {
+                $psPsa.Dispose()
+            }
+        }
     }
 
     Register-TestCase 'SafeDelete: long (>260-char) trees/roots, device-namespace, dot/slash & UNC share-root guards' {
@@ -968,10 +1037,49 @@ try {
         Assert-Equal $syncRes.PrunedCount 3 'Exact PrunedCount without double-counting duplicates or PruneDirs overlap'
     }
 
-    Invoke-OrderedTestCases -Cases @($script:RegisteredCases.ToArray()) -Salt 'Test-PluginCommon' -InvokeCase {
-        param($caseItem)
-        Invoke-TestCase -Name $caseItem.Name -Body $caseItem.Body
+    Register-TestCase 'TestAssertions: Assert-Throws and fail-closed Complete-TestSuite on unexecuted or failed cases' {
+        Assert-Throws { throw 'expected boom' } 'expected boom' 'Assert-Throws matches pattern'
+        $noThrowCaught = $false
+        try { Assert-Throws { $null = 1 } 'anything' 'no throw check' } catch { $noThrowCaught = $true }
+        Assert-True $noThrowCaught 'Assert-Throws fails when body does not throw'
+
+        $assertionsPath = Join-Path $repoRoot 'test\TestAssertions.ps1'
+        $psAssert = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $null = $psAssert.AddScript({
+                param($HelperPath)
+                . $HelperPath
+                Initialize-TestSuiteState
+                Register-TestCase 'never_ran' { Assert-True $true 'ok' }
+                $ecUnexecuted = Complete-TestSuite -SuiteName 'ProbeUnexecuted' -NoExit
+
+                Initialize-TestSuiteState
+                Register-TestCase 'will_fail' { Assert-True $false 'intentional fail' }
+                Invoke-RegisteredTestCases -Salt 'ProbeFail'
+                $ecFailed = Complete-TestSuite -SuiteName 'ProbeFailed' -NoExit
+
+                Initialize-TestSuiteState
+                Register-TestCase 'will_pass' { Assert-True $true 'ok' }
+                Invoke-RegisteredTestCases -Salt 'ProbePass'
+                $ecPassed = Complete-TestSuite -SuiteName 'ProbePassed' -NoExit
+
+                return [pscustomobject]@{
+                    Unexecuted = $ecUnexecuted
+                    Failed     = $ecFailed
+                    Passed     = $ecPassed
+                }
+            }).AddArgument($assertionsPath)
+            $res = $psAssert.Invoke() | Select-Object -First 1
+            Assert-Equal $res.Unexecuted 1 'Complete-TestSuite fails closed (1) when registered case never executed'
+            Assert-Equal $res.Failed 1 'Complete-TestSuite returns 1 when a test case failed'
+            Assert-Equal $res.Passed 0 'Complete-TestSuite returns 0 when all registered cases ran and passed'
+        }
+        finally {
+            $psAssert.Dispose()
+        }
     }
+
+    Invoke-RegisteredTestCases -Salt 'Test-PluginCommon'
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {
@@ -979,8 +1087,4 @@ finally {
     }
 }
 
-Write-Host ''
-Write-Host ("Test-PluginCommon.ps1: {0} passed, {1} failed." -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
-if ($script:Failed -gt 0) {
-    exit 1
-}
+Complete-TestSuite -SuiteName 'Test-PluginCommon.ps1'

@@ -331,6 +331,44 @@ render();
           },
         },
         {
+          name: 'browser.withPage opens/closes page and captures failure artifacts on throw',
+          fn: async () => {
+            let capturedPage = null;
+            const res = await browser.withPage('withpage-ok', async (page) => {
+              capturedPage = page;
+              await page.goto(baseUrl);
+              await page.waitForText('#out', /"clicks":0/);
+              await page.assertClean();
+              return 42;
+            });
+            assert.equal(res, 42);
+            await assert.rejects(() => capturedPage.evaluate(() => 1));
+
+            const artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-browser-wp-'));
+            const artGuard = createEnvGuard(['AGY_BROWSER_ARTIFACT_DIR']);
+            process.env.AGY_BROWSER_ARTIFACT_DIR = artifactDir;
+            let failedPage = null;
+            try {
+              await assert.rejects(
+                () => browser.withPage('withpage-fail', async (page) => {
+                  failedPage = page;
+                  await page.goto(baseUrl);
+                  throw new Error('withpage-boom');
+                }),
+                /withpage-boom/,
+              );
+              await assert.rejects(() => failedPage.evaluate(() => 1));
+              const files = fs.readdirSync(artifactDir);
+              assert.ok(files.some((f) => f.startsWith(`withpage-fail-${process.pid}-`) && f.endsWith('.png')));
+              assert.ok(files.some((f) => f.startsWith(`withpage-fail-${process.pid}-`) && f.endsWith('.html')));
+              assert.ok(files.some((f) => f.startsWith(`withpage-fail-${process.pid}-`) && f.endsWith('.diag.json')));
+            } finally {
+              artGuard.restore();
+              fs.rmSync(artifactDir, { recursive: true, force: true });
+            }
+          },
+        },
+        {
           name: 'getCspViolations captures inline script CSP violation',
           fn: async () => {
             await withFreshPage(async (page) => {

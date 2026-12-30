@@ -6,72 +6,6 @@
 
 Set-StrictMode -Version Latest
 
-function New-PerfBudgetTracker {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [double]$TotalBudgetSeconds = 180.0,
-
-        [Parameter(Mandatory = $false)]
-        [double]$SuiteBudgetSeconds = 60.0,
-
-        [Parameter(Mandatory = $false)]
-        [double]$MinParallelUtilization = 0.85
-    )
-
-    return [pscustomobject]@{
-        Stopwatch              = [System.Diagnostics.Stopwatch]::StartNew()
-        Entries                = (New-Object System.Collections.Generic.List[object])
-        TotalBudgetSeconds     = $TotalBudgetSeconds
-        SuiteBudgetSeconds     = $SuiteBudgetSeconds
-        MinParallelUtilization = $MinParallelUtilization
-    }
-}
-
-function Add-PerfBudgetEntry {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [pscustomobject]$Tracker,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Name,
-
-        [Parameter(Mandatory = $false)]
-        [ValidateSet('PASS', 'FAIL', 'SKIP')]
-        [string]$Status = 'PASS',
-
-        [Parameter(Mandatory = $false)]
-        [double]$ElapsedSeconds = 0.0,
-
-        [Parameter(Mandatory = $false)]
-        [string]$Details = '',
-
-        [Parameter(Mandatory = $false)]
-        [Nullable[int]]$Passed = $null,
-
-        [Parameter(Mandatory = $false)]
-        [Nullable[int]]$Failed = $null,
-
-        [Parameter(Mandatory = $false)]
-        [Nullable[int]]$Skipped = $null
-    )
-
-    $effPassed = if ($null -ne $Passed) { [int]$Passed } elseif ($Status -eq 'PASS') { 1 } else { 0 }
-    $effFailed = if ($null -ne $Failed) { [int]$Failed } elseif ($Status -eq 'FAIL') { 1 } else { 0 }
-    $effSkipped = if ($null -ne $Skipped) { [int]$Skipped } elseif ($Status -eq 'SKIP') { 1 } else { 0 }
-
-    $Tracker.Entries.Add([pscustomobject]@{
-        Name           = $Name
-        Status         = $Status
-        ElapsedSeconds = $ElapsedSeconds
-        Details        = $Details
-        Passed         = $effPassed
-        Failed         = $effFailed
-        Skipped        = $effSkipped
-    })
-}
-
 function Write-PerfBudgetSummary {
     [CmdletBinding()]
     param(
@@ -226,27 +160,28 @@ function Write-PerfBudgetSummary {
         Write-Warning "[PERF-BUDGET] Total run time ($('{0:F2}' -f $wallSeconds)s) exceeded ${TotalBudgetSeconds}s budget."
     }
 
+    $payload = [ordered]@{
+        totalElapsedSeconds      = $wallSeconds
+        cumulativeElapsedSeconds = $cumulativeSeconds
+        parallelWorkers          = $ParallelWorkers
+        parallelUtilization      = $parallelUtilization
+        minParallelUtilization   = $MinParallelUtilization
+        totalBudgetSeconds       = $TotalBudgetSeconds
+        suiteBudgetSeconds       = $SuiteBudgetSeconds
+        budgetBreached           = $budgetBreached
+        totalPassed              = $totalPassed
+        totalFailed              = $totalFailed
+        totalSkipped             = $totalSkipped
+        orderMode                = $effOrderMode
+        orderSeed                = $effOrderSeed
+        suites                   = @($sorted)
+    }
+
     if (-not [string]::IsNullOrWhiteSpace($JsonReport)) {
         $reportFull = [System.IO.Path]::GetFullPath($JsonReport)
         $reportParent = [System.IO.Path]::GetDirectoryName($reportFull)
         if (-not [string]::IsNullOrWhiteSpace($reportParent) -and -not [System.IO.Directory]::Exists($reportParent)) {
             [void][System.IO.Directory]::CreateDirectory($reportParent)
-        }
-        $payload = [ordered]@{
-            totalElapsedSeconds      = $wallSeconds
-            cumulativeElapsedSeconds = $cumulativeSeconds
-            parallelWorkers          = $ParallelWorkers
-            parallelUtilization      = $parallelUtilization
-            minParallelUtilization   = $MinParallelUtilization
-            totalBudgetSeconds       = $TotalBudgetSeconds
-            suiteBudgetSeconds       = $SuiteBudgetSeconds
-            budgetBreached           = $budgetBreached
-            totalPassed              = $totalPassed
-            totalFailed              = $totalFailed
-            totalSkipped             = $totalSkipped
-            orderMode                = $effOrderMode
-            orderSeed                = $effOrderSeed
-            suites                   = @($sorted)
         }
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($reportFull, ($payload | ConvertTo-Json -Depth 6) + "`n", $utf8NoBom)
@@ -265,5 +200,6 @@ function Write-PerfBudgetSummary {
         TotalSkipped             = $totalSkipped
         OrderMode                = $effOrderMode
         OrderSeed                = $effOrderSeed
+        JsonPayload              = $payload
     }
 }

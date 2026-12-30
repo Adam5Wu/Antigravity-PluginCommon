@@ -16,89 +16,6 @@ if ([System.IO.File]::Exists($script:TestRunnerRamScratchPath)) {
     . $script:TestRunnerRamScratchPath
 }
 
-function Get-RunnerPropValue {
-    param(
-        [AllowNull()][object]$Object,
-        [Parameter(Mandatory = $true)][string]$Name,
-        [AllowNull()][object]$DefaultValue = $null
-    )
-
-    if ($null -eq $Object) { return $DefaultValue }
-    if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Name)) { return $Object[$Name] }
-        return $DefaultValue
-    }
-    $prop = $Object.PSObject.Properties[$Name]
-    if ($null -ne $prop) { return $prop.Value }
-    return $DefaultValue
-}
-
-function Format-NativeCommandArgument {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Argument
-    )
-
-    if ($Argument.Length -eq 0) {
-        return '""'
-    }
-    if ($Argument -notmatch '[\s"]') {
-        return $Argument
-    }
-
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $backslashCount = 0
-
-    foreach ($ch in $Argument.ToCharArray()) {
-        if ($ch -eq '\') {
-            $backslashCount++
-        }
-        elseif ($ch -eq '"') {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount * 2)
-                $backslashCount = 0
-            }
-            [void]$sb.Append('\"')
-        }
-        else {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount)
-                $backslashCount = 0
-            }
-            [void]$sb.Append($ch)
-        }
-    }
-
-    if ($backslashCount -gt 0) {
-        [void]$sb.Append('\', $backslashCount * 2)
-    }
-    [void]$sb.Append('"')
-    return $sb.ToString()
-}
-
-function Join-NativeCommandArgs {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [AllowNull()]
-        [string[]]$Arguments = @()
-    )
-
-    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
-        return ''
-    }
-    $quoted = New-Object System.Collections.Generic.List[string]
-    foreach ($arg in $Arguments) {
-        $safeArg = if ($null -eq $arg) { '' } else { [string]$arg }
-        $quoted.Add((Format-NativeCommandArgument -Argument $safeArg))
-    }
-    return ($quoted.ToArray() -join ' ')
-}
-
 function New-AgyProcessStartInfo {
     [CmdletBinding()]
     param(
@@ -165,16 +82,17 @@ function Invoke-AgyCapturedProcess {
         [Parameter(Mandatory = $false)][string]$WorkingDirectory = '',
         [Parameter(Mandatory = $false)][AllowNull()][System.Collections.IDictionary]$Environment = $null,
         [Parameter(Mandatory = $false)][int]$TimeoutMs = 240000,
-        [Parameter(Mandatory = $false)][string]$StdIn = $null
+        [Parameter(Mandatory = $false)][AllowNull()][string]$StdIn = $null
     )
 
+    $hasStdIn = $PSBoundParameters.ContainsKey('StdIn') -and ($null -ne $StdIn)
     $psi = New-AgyProcessStartInfo `
         -FilePath $FilePath `
         -Arguments $Arguments `
         -RawArguments $RawArguments `
         -WorkingDirectory $WorkingDirectory `
         -Environment $Environment `
-        -RedirectStandardInput:($null -ne $StdIn)
+        -RedirectStandardInput:$hasStdIn
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -185,7 +103,7 @@ function Invoke-AgyCapturedProcess {
         if (-not $proc.Start()) {
             throw "Failed to start process '$FilePath'."
         }
-        if ($null -ne $StdIn) {
+        if ($hasStdIn) {
             try {
                 $stdinBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($StdIn)
                 if ($stdinBytes.Length -gt 0) {
@@ -806,18 +724,18 @@ function Resolve-SelectedTestSuites {
 
     $selected = New-Object System.Collections.Generic.List[object]
     foreach ($suite in $Suites) {
-        $name = [string](Get-RunnerPropValue $suite 'Name' '')
+        $name = [string](Get-OrderCasePropertyValue $suite 'Name' '')
         if ([string]::IsNullOrWhiteSpace($name)) {
             throw 'Each suite entry must define a non-empty Name.'
         }
         if ($excludeSet.Contains($name)) { continue }
 
-        $ciSafe = [bool](Get-RunnerPropValue $suite 'CiSafe' $true)
+        $ciSafe = [bool](Get-OrderCasePropertyValue $suite 'CiSafe' $true)
         if ($CiOnly -and (-not $ciSafe)) { continue }
 
         if ($onlyTokens.Count -gt 0) {
-            $group = [string](Get-RunnerPropValue $suite 'Group' '')
-            $suitePath = [string](Get-RunnerPropValue $suite 'Path' '')
+            $group = [string](Get-OrderCasePropertyValue $suite 'Group' '')
+            $suitePath = [string](Get-OrderCasePropertyValue $suite 'Path' '')
             $stem = if (-not [string]::IsNullOrWhiteSpace($suitePath)) { [System.IO.Path]::GetFileNameWithoutExtension($suitePath) } else { '' }
             $fileName = if (-not [string]::IsNullOrWhiteSpace($suitePath)) { [System.IO.Path]::GetFileName($suitePath) } else { '' }
 
@@ -832,7 +750,7 @@ function Resolve-SelectedTestSuites {
     }
 
     if ($selected.Count -eq 0) {
-        $avail = (@($Suites | ForEach-Object { [string](Get-RunnerPropValue $_ 'Name' '') }) -join ', ')
+        $avail = (@($Suites | ForEach-Object { [string](Get-OrderCasePropertyValue $_ 'Name' '') }) -join ', ')
         throw "No suites matched filters (-Only '$($Only -join ', ')', -CiOnly:$CiOnly). Available: $avail"
     }
 
@@ -848,9 +766,9 @@ function Resolve-DefaultSuiteLaunchSpec {
         [Parameter(Mandatory = $false)][hashtable]$Context = @{}
     )
 
-    $name = [string](Get-RunnerPropValue $Suite 'Name' '')
-    $suitePath = [string](Get-RunnerPropValue $Suite 'Path' '')
-    $timeoutMs = [int](Get-RunnerPropValue $Suite 'TimeoutMs' 240000)
+    $name = [string](Get-OrderCasePropertyValue $Suite 'Name' '')
+    $suitePath = [string](Get-OrderCasePropertyValue $Suite 'Path' '')
+    $timeoutMs = [int](Get-OrderCasePropertyValue $Suite 'TimeoutMs' 240000)
 
     if ($null -ne $CustomResolver) {
         $custom = & $CustomResolver $Suite $Context
@@ -859,13 +777,13 @@ function Resolve-DefaultSuiteLaunchSpec {
         }
     }
 
-    $skipReason = [string](Get-RunnerPropValue $Suite 'SkipReason' '')
+    $skipReason = [string](Get-OrderCasePropertyValue $Suite 'SkipReason' '')
     if (-not [string]::IsNullOrWhiteSpace($skipReason)) {
         return [pscustomobject]@{ SkipReason = $skipReason }
     }
 
-    $explicitFilePath = [string](Get-RunnerPropValue $Suite 'FilePath' '')
-    $kind = [string](Get-RunnerPropValue $Suite 'Kind' '')
+    $explicitFilePath = [string](Get-OrderCasePropertyValue $Suite 'FilePath' '')
+    $kind = [string](Get-OrderCasePropertyValue $Suite 'Kind' '')
     if ([string]::IsNullOrWhiteSpace($kind)) {
         if (-not [string]::IsNullOrWhiteSpace($explicitFilePath)) {
             $kind = 'custom'
@@ -883,15 +801,15 @@ function Resolve-DefaultSuiteLaunchSpec {
     }
 
     $extraEnv = @{}
-    $suiteEnv = Get-RunnerPropValue $Suite 'Environment' $null
+    $suiteEnv = Get-OrderCasePropertyValue $Suite 'Environment' $null
     if ($suiteEnv -is [System.Collections.IDictionary]) {
         foreach ($ek in $suiteEnv.Keys) {
             $extraEnv[[string]$ek] = $suiteEnv[$ek]
         }
     }
 
-    $workDir = [string](Get-RunnerPropValue $Suite 'WorkingDirectory' $RepoRoot)
-    $suiteArgs = [string[]]@(Get-RunnerPropValue $Suite 'Arguments' @())
+    $workDir = [string](Get-OrderCasePropertyValue $Suite 'WorkingDirectory' $RepoRoot)
+    $suiteArgs = [string[]]@(Get-OrderCasePropertyValue $Suite 'Arguments' @())
 
     if ($kind -eq 'custom') {
         if ([string]::IsNullOrWhiteSpace($explicitFilePath)) {
@@ -900,7 +818,7 @@ function Resolve-DefaultSuiteLaunchSpec {
         return [pscustomobject]@{
             FilePath         = $explicitFilePath
             Arguments        = $suiteArgs
-            RawArguments     = [string](Get-RunnerPropValue $Suite 'RawArguments' '')
+            RawArguments     = [string](Get-OrderCasePropertyValue $Suite 'RawArguments' '')
             WorkingDirectory = $workDir
             Environment      = $extraEnv
             TimeoutMs        = $timeoutMs
@@ -915,7 +833,7 @@ function Resolve-DefaultSuiteLaunchSpec {
     if ($kind -eq 'ps1') {
         $psExe = Join-Path $PSHOME 'powershell.exe'
         $ps1Args = @($suiteArgs)
-        if ([bool](Get-RunnerPropValue $Suite 'ForwardCiOnly' $false) -and $CiOnly) {
+        if ([bool](Get-OrderCasePropertyValue $Suite 'ForwardCiOnly' $false) -and $CiOnly) {
             $ps1Args += '-CiOnly'
         }
         $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $suitePath) + $ps1Args
@@ -934,7 +852,7 @@ function Resolve-DefaultSuiteLaunchSpec {
     }
 
     if ($kind -eq 'mjs') {
-        $requiresBrowser = [bool](Get-RunnerPropValue $Suite 'RequiresBrowser' $false)
+        $requiresBrowser = [bool](Get-OrderCasePropertyValue $Suite 'RequiresBrowser' $false)
         if ($requiresBrowser) {
             $browserExe = Resolve-ChromiumCommand -Optional
             if ([string]::IsNullOrWhiteSpace($browserExe)) {
@@ -961,20 +879,20 @@ function Resolve-DefaultSuiteLaunchSpec {
         }
 
         $nodeArgs = New-Object System.Collections.Generic.List[string]
-        foreach ($na in @(Get-RunnerPropValue $Suite 'NodeArgs' @())) {
+        foreach ($na in @(Get-OrderCasePropertyValue $Suite 'NodeArgs' @())) {
             $nodeArgs.Add([string]$na)
         }
-        if ([bool](Get-RunnerPropValue $Suite 'UseSidecarLoader' $false)) {
+        if ([bool](Get-OrderCasePropertyValue $Suite 'UseSidecarLoader' $false)) {
             $loaderUri = Resolve-SidecarSdkLoaderOrMockUri -RepoRoot $RepoRoot -ForceMock:$CiOnly
             $nodeArgs.Add("--import=$loaderUri")
         }
-        if ([bool](Get-RunnerPropValue $Suite 'ExposeHostLoaderEnv' $false) -and (-not $CiOnly)) {
+        if ([bool](Get-OrderCasePropertyValue $Suite 'ExposeHostLoaderEnv' $false) -and (-not $CiOnly)) {
             $hostLoader = Resolve-SidecarSdkLoaderUri -Optional
             if (-not [string]::IsNullOrWhiteSpace($hostLoader)) {
                 $extraEnv['AGY_HOST_SIDECAR_SDK_LOADER'] = $hostLoader
             }
         }
-        if (-not [bool](Get-RunnerPropValue $Suite 'OmitNodeTestFlag' $false)) {
+        if (-not [bool](Get-OrderCasePropertyValue $Suite 'OmitNodeTestFlag' $false)) {
             $nodeArgs.Add('--test')
         }
         $nodeArgs.Add($suitePath)
@@ -1006,7 +924,7 @@ function Resolve-DefaultSuiteLaunchSpec {
         $pyExe = Resolve-PythonToolCommand
         $pyArgs = New-Object System.Collections.Generic.List[string]
         $pyArgs.Add('-B')
-        $useDirect = [bool](Get-RunnerPropValue $Suite 'DirectPython' $false)
+        $useDirect = [bool](Get-OrderCasePropertyValue $Suite 'DirectPython' $false)
         if (-not $useDirect) {
             $orderPy = Join-Path $PSScriptRoot 'test_order.py'
             if (-not [System.IO.File]::Exists($orderPy)) {
@@ -1015,7 +933,7 @@ function Resolve-DefaultSuiteLaunchSpec {
             $pyArgs.Add($orderPy)
             $pyArgs.Add('-v')
         }
-        $targetArg = [string](Get-RunnerPropValue $Suite 'PythonTarget' $suitePath)
+        $targetArg = [string](Get-OrderCasePropertyValue $Suite 'PythonTarget' $suitePath)
         $pyArgs.Add($targetArg)
         foreach ($sa in $suiteArgs) {
             $pyArgs.Add([string]$sa)
@@ -1164,9 +1082,9 @@ function Resolve-AgyTestMaxWorkers {
     $cpuNames = New-Object System.Collections.Generic.List[string]
     foreach ($proc in @($effProcessors)) {
         if ($null -eq $proc) { continue }
-        $nc = Get-RunnerPropValue $proc 'NumberOfCores' $null
-        $nl = Get-RunnerPropValue $proc 'NumberOfLogicalProcessors' $null
-        $pn = Get-RunnerPropValue $proc 'Name' $null
+        $nc = Get-OrderCasePropertyValue $proc 'NumberOfCores' $null
+        $nl = Get-OrderCasePropertyValue $proc 'NumberOfLogicalProcessors' $null
+        $pn = Get-OrderCasePropertyValue $proc 'Name' $null
         if ($null -ne $nc) {
             $ncInt = 0
             if ([int]::TryParse([string]$nc, [ref]$ncInt) -and $ncInt -gt 0) {
@@ -1287,6 +1205,8 @@ function Invoke-AgyTestSuiteMatrix {
     $savedModCache = [System.Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath', 'Process')
     $savedDrivePool = if (-not [string]::IsNullOrWhiteSpace($DrivePoolEnvVar)) { [System.Environment]::GetEnvironmentVariable($DrivePoolEnvVar, 'Process') } else { $null }
     $savedBrowser = [System.Environment]::GetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', 'Process')
+    $savedNodePath = [System.Environment]::GetEnvironmentVariable('AGY_NODE_PATH', 'Process')
+    $savedSidecarLoader = [System.Environment]::GetEnvironmentVariable('SIDECAR_SDK_LOADER', 'Process')
 
     $ramScratch = $null
     $orderCfg = $null
@@ -1313,6 +1233,45 @@ function Invoke-AgyTestSuiteMatrix {
                 -Quiet:$QuietPass
         }
 
+        $needsSidecar = $false
+        $needsBrowser = $false
+        $needsNode = $false
+        foreach ($s in $selectedSuites) {
+            if ([bool](Get-OrderCasePropertyValue $s 'UseSidecarLoader' $false) -or [bool](Get-OrderCasePropertyValue $s 'ExposeHostLoaderEnv' $false)) {
+                $needsSidecar = $true
+            }
+            if ([bool](Get-OrderCasePropertyValue $s 'RequiresBrowser' $false)) {
+                $needsBrowser = $true
+            }
+            $sKind = [string](Get-OrderCasePropertyValue $s 'Kind' '')
+            $sExplicitFile = [string](Get-OrderCasePropertyValue $s 'FilePath' '')
+            $sPath = [string](Get-OrderCasePropertyValue $s 'Path' '')
+            $sExt = if (-not [string]::IsNullOrWhiteSpace($sPath)) { [System.IO.Path]::GetExtension($sPath).ToLowerInvariant() } else { '' }
+            $isMjs = ($sKind -eq 'mjs') -or ([string]::IsNullOrWhiteSpace($sKind) -and [string]::IsNullOrWhiteSpace($sExplicitFile) -and $sExt -in @('.mjs', '.js'))
+            if ($isMjs -or [bool](Get-OrderCasePropertyValue $s 'UsesNode' $false)) {
+                $needsNode = $true
+            }
+        }
+
+        if ((-not $CiOnly) -and $needsSidecar -and [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
+            $sidecarUri = Resolve-SidecarSdkLoaderUri -Optional
+            if (-not [string]::IsNullOrWhiteSpace($sidecarUri)) {
+                $env:SIDECAR_SDK_LOADER = ([System.Uri]$sidecarUri).LocalPath
+            }
+        }
+        if ($needsBrowser -and [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_TEST_BROWSER)) {
+            $browserCmd = Resolve-ChromiumCommand -Optional
+            if (-not [string]::IsNullOrWhiteSpace($browserCmd)) {
+                $env:ANTIGRAVITY_TEST_BROWSER = $browserCmd
+            }
+        }
+        if ($needsNode -and [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH)) {
+            $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
+            if (-not [string]::IsNullOrWhiteSpace($nodeCmd)) {
+                $env:AGY_NODE_PATH = $nodeCmd
+            }
+        }
+
         $context = @{
             RepoRoot   = $RepoRoot
             CiOnly     = [bool]$CiOnly
@@ -1335,7 +1294,7 @@ function Invoke-AgyTestSuiteMatrix {
 
         $maxDriveQuota = 0
         foreach ($s in $selectedSuites) {
-            $dq = [int](Get-RunnerPropValue $s 'DriveQuota' 0)
+            $dq = [int](Get-OrderCasePropertyValue $s 'DriveQuota' 0)
             if ($dq -gt $maxDriveQuota) { $maxDriveQuota = $dq }
         }
         if ($maxDriveQuota -gt 0 -and $freeDrives.Count -lt $maxDriveQuota) {
@@ -1353,15 +1312,27 @@ function Invoke-AgyTestSuiteMatrix {
             $parList = New-Object System.Collections.Generic.List[object]
             $serList = New-Object System.Collections.Generic.List[object]
             foreach ($s in $selectedSuites) {
-                if ([bool](Get-RunnerPropValue $s 'SerialOnly' $false)) {
+                if ([bool](Get-OrderCasePropertyValue $s 'SerialOnly' $false)) {
                     $serList.Add($s)
                 }
                 else {
                     $parList.Add($s)
                 }
             }
-            foreach ($item in @($parList | Sort-Object -Property @{ Expression = { -[double](Get-RunnerPropValue $_ 'Weight' 0) } })) {
-                $parallelQueue.Add($item)
+            if ($parList.Count -gt 0) {
+                $preOrderedPar = Get-OrderedTestItems -Items @($parList.ToArray()) -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt "$OrderSalt-parallel" -Quiet
+                $indexedPar = New-Object System.Collections.Generic.List[object]
+                for ($pi = 0; $pi -lt $preOrderedPar.Count; $pi++) {
+                    $s = $preOrderedPar[$pi]
+                    $indexedPar.Add([pscustomobject]@{
+                        Item   = $s
+                        Idx    = $pi
+                        Weight = [double](Get-OrderCasePropertyValue $s 'Weight' 0)
+                    })
+                }
+                foreach ($entry in @($indexedPar.ToArray() | Sort-Object -Property @{ Expression = { -$_.Weight } }, @{ Expression = { $_.Idx } })) {
+                    $parallelQueue.Add($entry.Item)
+                }
             }
             if ($serList.Count -gt 0) {
                 $orderedSerial = Get-OrderedTestItems -Items @($serList.ToArray()) -Mode $orderCfg.Mode -Seed $orderCfg.Seed -Salt "$OrderSalt-serial" -Quiet
@@ -1449,7 +1420,7 @@ function Invoke-AgyTestSuiteMatrix {
                 "exit=0"
             }
 
-            $suiteName = [string](Get-RunnerPropValue $Suite 'Name' '')
+            $suiteName = [string](Get-OrderCasePropertyValue $Suite 'Name' '')
             if ((-not $QuietPass) -or ($status -eq 'FAIL')) {
                 $color = switch ($status) { 'FAIL' { 'Red' }; 'SKIP' { 'Yellow' }; default { 'Cyan' } }
                 Write-Host ("==> {0} [{1}] ({2:F2}s)" -f $suiteName, $status, $ElapsedSec) -ForegroundColor $color
@@ -1484,7 +1455,7 @@ function Invoke-AgyTestSuiteMatrix {
                 while ((-not $stopScheduling) -and $availableSlots.Count -gt 0 -and $parallelQueue.Count -gt 0) {
                     $pickedIndex = -1
                     for ($i = 0; $i -lt $parallelQueue.Count; $i++) {
-                        $dq = [int](Get-RunnerPropValue $parallelQueue[$i] 'DriveQuota' 0)
+                        $dq = [int](Get-OrderCasePropertyValue $parallelQueue[$i] 'DriveQuota' 0)
                         if ($dq -le $freeDrives.Count) {
                             $pickedIndex = $i
                             break
@@ -1492,8 +1463,8 @@ function Invoke-AgyTestSuiteMatrix {
                     }
                     if ($pickedIndex -lt 0) {
                         if ($runningWorkers.Count -eq 0) {
-                            $needQuota = [int](Get-RunnerPropValue $parallelQueue[0] 'DriveQuota' 0)
-                            throw "Insufficient drives ($($freeDrives.Count) available) for suite '$(Get-RunnerPropValue $parallelQueue[0] 'Name' '')' (DriveQuota $needQuota)."
+                            $needQuota = [int](Get-OrderCasePropertyValue $parallelQueue[0] 'DriveQuota' 0)
+                            throw "Insufficient drives ($($freeDrives.Count) available) for suite '$(Get-OrderCasePropertyValue $parallelQueue[0] 'Name' '')' (DriveQuota $needQuota)."
                         }
                         break
                     }
@@ -1502,7 +1473,7 @@ function Invoke-AgyTestSuiteMatrix {
                     $parallelQueue.RemoveAt($pickedIndex)
 
                     $spec = Resolve-DefaultSuiteLaunchSpec -Suite $suite -RepoRoot $RepoRoot -CiOnly:$CiOnly -CustomResolver $ResolveSuiteCommand -Context $context
-                    $skipReason = [string](Get-RunnerPropValue $spec 'SkipReason' '')
+                    $skipReason = [string](Get-OrderCasePropertyValue $spec 'SkipReason' '')
                     if (-not [string]::IsNullOrWhiteSpace($skipReason)) {
                         $null = & $recordCompletion $suite 0 0.0 '' '' $skipReason
                         continue
@@ -1511,7 +1482,7 @@ function Invoke-AgyTestSuiteMatrix {
                     $slotId = $availableSlots[0]
                     $availableSlots.RemoveAt(0)
 
-                    $dq = [int](Get-RunnerPropValue $suite 'DriveQuota' 0)
+                    $dq = [int](Get-OrderCasePropertyValue $suite 'DriveQuota' 0)
                     $leasedDrives = @()
                     if ($dq -gt 0) {
                         $leasedDrives = [string[]]@($freeDrives.GetRange(0, $dq))
@@ -1528,7 +1499,7 @@ function Invoke-AgyTestSuiteMatrix {
                     if (-not [string]::IsNullOrWhiteSpace($DrivePoolEnvVar)) {
                         $procEnv[$DrivePoolEnvVar] = if ($leasedDrives.Count -gt 0) { $leasedDrives -join ',' } else { $null }
                     }
-                    $specEnv = Get-RunnerPropValue $spec 'Environment' $null
+                    $specEnv = Get-OrderCasePropertyValue $spec 'Environment' $null
                     if ($specEnv -is [System.Collections.IDictionary]) {
                         foreach ($ek in $specEnv.Keys) {
                             $procEnv[[string]$ek] = $specEnv[$ek]
@@ -1537,8 +1508,8 @@ function Invoke-AgyTestSuiteMatrix {
 
                     $isPersistentPs1 = $useParallel -and
                         ($null -eq $ResolveSuiteCommand) -and
-                        ([bool](Get-RunnerPropValue $spec 'IsPs1File' $false)) -and
-                        (-not [bool](Get-RunnerPropValue $suite 'IsolatedProcess' $false))
+                        ([bool](Get-OrderCasePropertyValue $spec 'IsPs1File' $false)) -and
+                        (-not [bool](Get-OrderCasePropertyValue $suite 'IsolatedProcess' $false))
 
                     if ($isPersistentPs1) {
                         if ([string]::IsNullOrWhiteSpace($workerScriptPath)) {
@@ -1573,8 +1544,8 @@ function Invoke-AgyTestSuiteMatrix {
                             cmd              = 'run'
                             jobId            = $jobId
                             suitePath        = [string]$spec.SuitePath
-                            workingDirectory = [string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)
-                            arguments        = @([string[]]@(Get-RunnerPropValue $spec 'Ps1Arguments' @()))
+                            workingDirectory = [string](Get-OrderCasePropertyValue $spec 'WorkingDirectory' $RepoRoot)
+                            arguments        = @([string[]]@(Get-OrderCasePropertyValue $spec 'Ps1Arguments' @()))
                             environment      = $procEnv
                         }) | ConvertTo-Json -Depth 4 -Compress
 
@@ -1606,16 +1577,16 @@ function Invoke-AgyTestSuiteMatrix {
                             JobId        = $jobId
                             SlotId       = $slotId
                             LeasedDrives = $leasedDrives
-                            TimeoutMs    = [int](Get-RunnerPropValue $spec 'TimeoutMs' 240000)
+                            TimeoutMs    = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
                             Stopwatch    = $jobSw
                         })
                     }
                     else {
                         $psi = New-AgyProcessStartInfo `
                             -FilePath ([string]$spec.FilePath) `
-                            -Arguments ([string[]]@(Get-RunnerPropValue $spec 'Arguments' @())) `
-                            -RawArguments ([string](Get-RunnerPropValue $spec 'RawArguments' '')) `
-                            -WorkingDirectory ([string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)) `
+                            -Arguments ([string[]]@(Get-OrderCasePropertyValue $spec 'Arguments' @())) `
+                            -RawArguments ([string](Get-OrderCasePropertyValue $spec 'RawArguments' '')) `
+                            -WorkingDirectory ([string](Get-OrderCasePropertyValue $spec 'WorkingDirectory' $RepoRoot)) `
                             -Environment $procEnv
 
                         $proc = New-Object System.Diagnostics.Process
@@ -1623,7 +1594,7 @@ function Invoke-AgyTestSuiteMatrix {
                         $started = $false
                         try {
                             $started = $proc.Start()
-                            if (-not $started) { throw "Failed starting worker process for '$(Get-RunnerPropValue $suite 'Name' '')'." }
+                            if (-not $started) { throw "Failed starting worker process for '$(Get-OrderCasePropertyValue $suite 'Name' '')'." }
                         }
                         catch {
                             try { $proc.Dispose() } catch {}
@@ -1640,7 +1611,7 @@ function Invoke-AgyTestSuiteMatrix {
                             ErrTask      = $proc.StandardError.ReadToEndAsync()
                             SlotId       = $slotId
                             LeasedDrives = $leasedDrives
-                            TimeoutMs    = [int](Get-RunnerPropValue $spec 'TimeoutMs' 240000)
+                            TimeoutMs    = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
                             Stopwatch    = [System.Diagnostics.Stopwatch]::StartNew()
                         })
                     }
@@ -1743,17 +1714,17 @@ function Invoke-AgyTestSuiteMatrix {
         if ((-not ($FailFast -and $hadFail)) -and $serialQueue.Count -gt 0) {
             foreach ($suite in $serialQueue) {
                 $spec = Resolve-DefaultSuiteLaunchSpec -Suite $suite -RepoRoot $RepoRoot -CiOnly:$CiOnly -CustomResolver $ResolveSuiteCommand -Context $context
-                $skipReason = [string](Get-RunnerPropValue $spec 'SkipReason' '')
+                $skipReason = [string](Get-OrderCasePropertyValue $spec 'SkipReason' '')
                 if (-not [string]::IsNullOrWhiteSpace($skipReason)) {
                     $null = & $recordCompletion $suite 0 0.0 '' '' $skipReason
                     continue
                 }
 
-                $dq = [int](Get-RunnerPropValue $suite 'DriveQuota' 0)
+                $dq = [int](Get-OrderCasePropertyValue $suite 'DriveQuota' 0)
                 $leasedDrives = @()
                 if ($dq -gt 0) {
                     if ($freeDrives.Count -lt $dq) {
-                        throw "Insufficient drives ($($freeDrives.Count) available) for suite '$(Get-RunnerPropValue $suite 'Name' '')' (DriveQuota $dq)."
+                        throw "Insufficient drives ($($freeDrives.Count) available) for suite '$(Get-OrderCasePropertyValue $suite 'Name' '')' (DriveQuota $dq)."
                     }
                     $leasedDrives = [string[]]@($freeDrives.GetRange(0, $dq))
                     $freeDrives.RemoveRange(0, $dq)
@@ -1770,7 +1741,7 @@ function Invoke-AgyTestSuiteMatrix {
                     if (-not [string]::IsNullOrWhiteSpace($DrivePoolEnvVar)) {
                         $procEnv[$DrivePoolEnvVar] = if ($leasedDrives.Count -gt 0) { $leasedDrives -join ',' } else { $null }
                     }
-                    $specEnv = Get-RunnerPropValue $spec 'Environment' $null
+                    $specEnv = Get-OrderCasePropertyValue $spec 'Environment' $null
                     if ($specEnv -is [System.Collections.IDictionary]) {
                         foreach ($ek in $specEnv.Keys) {
                             $procEnv[[string]$ek] = $specEnv[$ek]
@@ -1779,11 +1750,11 @@ function Invoke-AgyTestSuiteMatrix {
 
                     $res = Invoke-AgyCapturedProcess `
                         -FilePath ([string]$spec.FilePath) `
-                        -Arguments ([string[]]@(Get-RunnerPropValue $spec 'Arguments' @())) `
-                        -RawArguments ([string](Get-RunnerPropValue $spec 'RawArguments' '')) `
-                        -WorkingDirectory ([string](Get-RunnerPropValue $spec 'WorkingDirectory' $RepoRoot)) `
+                        -Arguments ([string[]]@(Get-OrderCasePropertyValue $spec 'Arguments' @())) `
+                        -RawArguments ([string](Get-OrderCasePropertyValue $spec 'RawArguments' '')) `
+                        -WorkingDirectory ([string](Get-OrderCasePropertyValue $spec 'WorkingDirectory' $RepoRoot)) `
                         -Environment $procEnv `
-                        -TimeoutMs ([int](Get-RunnerPropValue $spec 'TimeoutMs' 240000))
+                        -TimeoutMs ([int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000))
 
                     $row = & $recordCompletion $suite $res.ExitCode ($res.ElapsedMs / 1000.0) $res.Stdout $res.Stderr ''
                     if ($FailFast -and $row.Status -eq 'FAIL') {
@@ -1835,6 +1806,8 @@ function Invoke-AgyTestSuiteMatrix {
             [System.Environment]::SetEnvironmentVariable($DrivePoolEnvVar, $savedDrivePool, 'Process')
         }
         [System.Environment]::SetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', $savedBrowser, 'Process')
+        [System.Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $savedNodePath, 'Process')
+        [System.Environment]::SetEnvironmentVariable('SIDECAR_SDK_LOADER', $savedSidecarLoader, 'Process')
     }
 
     $effOrderMode = if ($null -ne $orderCfg) { $orderCfg.Mode } else { $Order.ToLowerInvariant() }

@@ -6,6 +6,72 @@
 
 Set-StrictMode -Version Latest
 
+function Format-NativeCommandArgument {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Argument
+    )
+
+    if ($Argument.Length -eq 0) {
+        return '""'
+    }
+    if ($Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashCount = 0
+
+    foreach ($ch in $Argument.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashCount++
+        }
+        elseif ($ch -eq '"') {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append('\', $backslashCount * 2)
+                $backslashCount = 0
+            }
+            [void]$sb.Append('\"')
+        }
+        else {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append('\', $backslashCount)
+                $backslashCount = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+
+    if ($backslashCount -gt 0) {
+        [void]$sb.Append('\', $backslashCount * 2)
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Join-NativeCommandArgs {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$Arguments = @()
+    )
+
+    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
+        return ''
+    }
+    $quoted = New-Object System.Collections.Generic.List[string]
+    foreach ($arg in $Arguments) {
+        $safeArg = if ($null -eq $arg) { '' } else { [string]$arg }
+        $quoted.Add((Format-NativeCommandArgument -Argument $safeArg))
+    }
+    return ($quoted.ToArray() -join ' ')
+}
+
 function Resolve-AgyNodeCommand {
     [CmdletBinding()]
     param(
@@ -193,52 +259,91 @@ function Resolve-ChromiumCommand {
     throw 'No Chromium/Chrome/Edge executable found (checked ANTIGRAVITY_TEST_BROWSER, CHROME_BIN, CHROME_PATH, standard install paths, and PATH).'
 }
 
-function Resolve-PythonToolCommand {
+function Get-PythonToolCandidates {
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [switch]$Optional
-    )
+    param()
 
     $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
-        $candidates.Add($env:SERIAL_MONITOR_PYTHON)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $candidates.Add((Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe'))
-        $candidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe'))
-        $candidates.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe'))
-        $candidates.Add((Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe'))
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-        $candidates.Add((Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe'))
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCand = {
+        param([string]$PathValue)
+        if (-not [string]::IsNullOrWhiteSpace($PathValue) -and $seen.Add($PathValue)) {
+            $candidates.Add($PathValue)
+        }
     }
 
-    foreach ($c in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($c) -and [System.IO.File]::Exists($c)) {
-            return $c
-        }
+    if (-not [string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
+        & $addCand $env:SERIAL_MONITOR_PYTHON
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        & $addCand (Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe')
+        & $addCand (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe')
+        & $addCand (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe')
+        & $addCand (Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        & $addCand (Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe')
     }
 
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
         $uvPyRoot = Join-Path $env:USERPROFILE 'scoop\persist\uv\python\versions'
         if ([System.IO.Directory]::Exists($uvPyRoot)) {
-            $pyExe = Get-ChildItem -LiteralPath $uvPyRoot -Filter 'python.exe' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $pyExe) {
-                return $pyExe.FullName
+            foreach ($pyExe in @(Get-ChildItem -LiteralPath $uvPyRoot -Filter 'python.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
+                & $addCand $pyExe.FullName
             }
         }
     }
 
     foreach ($cmdName in @('python.exe', 'python', 'py')) {
         $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-        if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source)) -and [System.IO.File]::Exists($cmd.Source)) {
-            return $cmd.Source
+        if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source))) {
+            & $addCand $cmd.Source
+        }
+    }
+
+    return [string[]]@($candidates.ToArray())
+}
+
+function Resolve-PythonToolCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$Optional,
+
+        [Parameter(Mandatory = $false)]
+        [string]$RequireModule = ''
+    )
+
+    $needsModule = -not [string]::IsNullOrWhiteSpace($RequireModule)
+    foreach ($c in @(Get-PythonToolCandidates)) {
+        if ([string]::IsNullOrWhiteSpace($c) -or (-not [System.IO.File]::Exists($c))) {
+            continue
+        }
+        if (-not $needsModule) {
+            return $c
+        }
+
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $global:LASTEXITCODE = 0
+            $null = & $c -B -c "import $RequireModule" 2>$null
+            if ($null -eq $LASTEXITCODE -or [int]$LASTEXITCODE -eq 0) {
+                return $c
+            }
+        }
+        catch {}
+        finally {
+            $ErrorActionPreference = $prevEap
         }
     }
 
     if ($Optional) {
         return $null
+    }
+    if ($needsModule) {
+        throw "No Python executable with module '$RequireModule' found (checked SERIAL_MONITOR_PYTHON, PlatformIO penv, uv Python, and PATH)."
     }
     throw 'No Python executable found (checked SERIAL_MONITOR_PYTHON, PlatformIO penv, uv Python, and PATH).'
 }
@@ -269,6 +374,37 @@ function Resolve-RuffCommand {
     throw 'ruff executable was not found (checked RUFF_PATH, PATH, and Scoop shims).'
 }
 
+function Resolve-EslintCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [switch]$Optional,
+
+        [Parameter(Mandatory = $false)]
+        [string]$EslintPath = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($EslintPath) -and [System.IO.File]::Exists($EslintPath)) {
+        return $EslintPath
+    }
+    foreach ($cand in @('eslint.cmd', 'eslint.exe', 'eslint')) {
+        $found = Get-Command $cand -ErrorAction SilentlyContinue
+        if ($null -ne $found -and (-not [string]::IsNullOrWhiteSpace($found.Source)) -and [System.IO.File]::Exists($found.Source)) {
+            return $found.Source
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        $runnerEslint = Join-Path $env:RUNNER_TEMP 'eslint-runner\node_modules\.bin\eslint.cmd'
+        if ([System.IO.File]::Exists($runnerEslint)) {
+            return $runnerEslint
+        }
+    }
+    if ($Optional) {
+        return $null
+    }
+    throw 'eslint command was not found on PATH.'
+}
+
 function Invoke-NodeEslint {
     [CmdletBinding()]
     param(
@@ -285,28 +421,7 @@ function Invoke-NodeEslint {
         [string]$EslintPath = ''
     )
 
-    $eslintCmd = $null
-    if (-not [string]::IsNullOrWhiteSpace($EslintPath) -and [System.IO.File]::Exists($EslintPath)) {
-        $eslintCmd = $EslintPath
-    }
-    if (-not $eslintCmd) {
-        foreach ($cand in @('eslint.cmd', 'eslint.exe', 'eslint')) {
-            $found = Get-Command $cand -ErrorAction SilentlyContinue
-            if ($null -ne $found -and (-not [string]::IsNullOrWhiteSpace($found.Source))) {
-                $eslintCmd = $found.Source
-                break
-            }
-        }
-    }
-    if (-not $eslintCmd -and (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP))) {
-        $runnerEslint = Join-Path $env:RUNNER_TEMP 'eslint-runner\node_modules\.bin\eslint.cmd'
-        if ([System.IO.File]::Exists($runnerEslint)) {
-            $eslintCmd = $runnerEslint
-        }
-    }
-    if (-not $eslintCmd) {
-        throw 'eslint command was not found on PATH.'
-    }
+    $eslintCmd = Resolve-EslintCommand -EslintPath $EslintPath
 
     $pushed = $false
     if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {

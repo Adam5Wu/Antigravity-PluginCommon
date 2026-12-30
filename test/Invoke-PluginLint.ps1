@@ -144,28 +144,22 @@ else {
 }
 
 [string[]]$effEslintTargets = ConvertTo-TokenArray -RawValues $EslintTargets -DefaultValues @('.')
-$eslintBin = $null
-foreach ($cand in @('eslint.cmd', 'eslint.exe', 'eslint')) {
-    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and (-not [string]::IsNullOrWhiteSpace($cmd.Source))) {
-        $eslintBin = $cmd.Source
-        break
-    }
-}
-if (-not $eslintBin -and (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP))) {
-    $runnerBin = Join-Path $env:RUNNER_TEMP 'eslint-runner\node_modules\.bin\eslint.cmd'
-    if ([System.IO.File]::Exists($runnerBin)) {
-        $eslintBin = $runnerBin
-    }
-}
+$eslintBin = Resolve-EslintCommand -Optional
 if (-not $eslintBin -and $InstallMissingTools) {
     $runnerTempRoot = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
     $eslintDir = Join-Path $runnerTempRoot 'eslint-runner'
     New-Item -ItemType Directory -Path $eslintDir -Force | Out-Null
-    $global:LASTEXITCODE = 0
-    & npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Failed installing eslint@9'
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 0
+        & npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            throw "Failed installing eslint@9 (exit $LASTEXITCODE)"
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
     }
     $eslintBin = Join-Path $eslintDir 'node_modules\.bin\eslint.cmd'
 }
@@ -199,10 +193,17 @@ if ($HasPython) {
     $ruffExe = Resolve-RuffCommand -Optional
     if ([string]::IsNullOrWhiteSpace($ruffExe) -and $InstallMissingTools) {
         $pyExe = Resolve-PythonToolCommand
-        $global:LASTEXITCODE = 0
-        & $pyExe -m pip install --quiet ruff
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Failed installing ruff'
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $global:LASTEXITCODE = 0
+            & $pyExe -m pip install --quiet ruff
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+                throw "Failed installing ruff (exit $LASTEXITCODE)"
+            }
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
         }
         $ruffExe = Resolve-RuffCommand -Optional
         if ([string]::IsNullOrWhiteSpace($ruffExe)) {
