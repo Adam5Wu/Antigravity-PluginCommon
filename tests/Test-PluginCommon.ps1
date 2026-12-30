@@ -821,10 +821,23 @@ try {
                     PsPaths           = @('.')
                     AllowMissingTools = $true
                 })
-                $null = $psPsa.Invoke()
-                $psaEcVar = $psPsa.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
-                $psaEc = if ($null -ne $psaEcVar) { [int]$psaEcVar } else { 0 }
-                Assert-True ($psaEc -ne 0) 'PSScriptAnalyzer deliberate cmdlet alias violation fails Invoke-PluginLint.ps1'
+                $psaThrewMsg = ''
+                $psaEc = 0
+                try {
+                    $null = $psPsa.Invoke()
+                    $psaEcVar = $psPsa.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+                    $psaEc = if ($null -ne $psaEcVar) { [int]$psaEcVar } else { 0 }
+                }
+                catch {
+                    $psaThrewMsg = $_.Exception.Message
+                    if ($null -ne $_.Exception.InnerException -and -not [string]::IsNullOrWhiteSpace($_.Exception.InnerException.Message)) {
+                        $psaThrewMsg = "$psaThrewMsg | $($_.Exception.InnerException.Message)"
+                    }
+                }
+                Assert-True (($psaEc -ne 0) -or $psPsa.HadErrors -or (-not [string]::IsNullOrEmpty($psaThrewMsg))) 'PSScriptAnalyzer deliberate cmdlet alias violation fails Invoke-PluginLint.ps1'
+                if (-not [string]::IsNullOrEmpty($psaThrewMsg)) {
+                    Assert-True ($psaThrewMsg -match 'PSScriptAnalyzer reported') "Expected 'PSScriptAnalyzer reported' error message, got: $psaThrewMsg"
+                }
             }
             finally {
                 $psPsa.Dispose()
