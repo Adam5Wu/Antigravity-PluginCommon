@@ -18,6 +18,11 @@ if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) 
     . $script:ProcessLivenessPath
 }
 
+$script:VmMemoryWarmupPath = Join-Path $PSScriptRoot 'VmMemoryWarmup.ps1'
+if ((-not (Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup')) -and [System.IO.File]::Exists($script:VmMemoryWarmupPath)) {
+    . $script:VmMemoryWarmupPath
+}
+
 function Get-AgyTestJsonPropertyValue {
     param(
         [AllowNull()][object]$Object,
@@ -278,6 +283,93 @@ function Read-AgyTestLowSpaceWarnPctFromConfigFile {
     return $fallback
 }
 
+function Resolve-AgyTestVmWarmupSettings {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$BuildConfig,
+        [Parameter(Mandatory = $false)][bool]$HasBuildObject = $false
+    )
+
+    $enabled = $true
+    $rawEnabled = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupEnabled' $null
+    if ($rawEnabled -is [bool]) {
+        $enabled = [bool]$rawEnabled
+    }
+
+    $defaultMinMB = if ($HasBuildObject) { 512 } else { 256 }
+    $minMB = $defaultMinMB
+
+    $rawMin = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupMinMB' $null
+    $parsedMin = $null
+    if ($null -ne $rawMin -and ($rawMin -is [ValueType]) -and -not ($rawMin -is [bool]) -and -not ($rawMin -is [char])) {
+        try {
+            $dblVal = [double]$rawMin
+            if (-not [double]::IsNaN($dblVal) -and -not [double]::IsInfinity($dblVal)) {
+                $intVal = [int]$dblVal
+                if ([double]$intVal -eq $dblVal) {
+                    $parsedMin = $intVal
+                }
+            }
+        }
+        catch {}
+    }
+
+    if ($null -ne $parsedMin) {
+        $minMB = [Math]::Min(65536, [Math]::Max(256, $parsedMin))
+    }
+    else {
+        $rawTrigger = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupTriggerMB' $null
+        $parsedTrigger = $null
+        if ($null -ne $rawTrigger -and ($rawTrigger -is [ValueType]) -and -not ($rawTrigger -is [bool]) -and -not ($rawTrigger -is [char])) {
+            try {
+                $dblTrig = [double]$rawTrigger
+                if (-not [double]::IsNaN($dblTrig) -and -not [double]::IsInfinity($dblTrig)) {
+                    $intTrig = [int]$dblTrig
+                    if ([double]$intTrig -eq $dblTrig) {
+                        $parsedTrigger = $intTrig
+                    }
+                }
+            }
+            catch {}
+        }
+        if ($null -ne $parsedTrigger) {
+            $minMB = [Math]::Min(65536, [Math]::Max(256, $parsedTrigger))
+        }
+    }
+
+    return [pscustomobject]@{
+        VmWarmupEnabled = $enabled
+        VmWarmupMinMB   = [int]$minMB
+    }
+}
+
+function Read-AgyTestVmWarmupSettingsFromConfigFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigPath
+    )
+
+    if (-not [System.IO.File]::Exists($ConfigPath)) {
+        return (Resolve-AgyTestVmWarmupSettings -BuildConfig $null -HasBuildObject:$false)
+    }
+    try {
+        $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, $utf8Strict)
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return (Resolve-AgyTestVmWarmupSettings -BuildConfig $null -HasBuildObject:$false)
+        }
+        $cfg = $raw | ConvertFrom-Json
+        if ($null -eq $cfg) {
+            return (Resolve-AgyTestVmWarmupSettings -BuildConfig $null -HasBuildObject:$false)
+        }
+        $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+        $hasBuildObj = ($null -ne $bld) -and (($bld -is [System.Collections.IDictionary]) -or ($bld -is [System.Management.Automation.PSCustomObject]))
+        return (Resolve-AgyTestVmWarmupSettings -BuildConfig $bld -HasBuildObject:$hasBuildObj)
+    }
+    catch {}
+    return (Resolve-AgyTestVmWarmupSettings -BuildConfig $null -HasBuildObject:$false)
+}
+
 function Resolve-AgyTestActiveRamRootFromConfig {
     [CmdletBinding()]
     param(
@@ -322,6 +414,7 @@ function Resolve-AgyTestActiveRamRootFromConfig {
     }
 
     $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+    $hasBuildObj = ($null -ne $bld) -and (($bld -is [System.Collections.IDictionary]) -or ($bld -is [System.Management.Automation.PSCustomObject]))
     $rawSub = Get-AgyTestJsonPropertyValue $bld 'rootSubfolder' ''
     if ($null -ne $rawSub -and -not ($rawSub -is [string])) {
         return $null
@@ -330,11 +423,14 @@ function Resolve-AgyTestActiveRamRootFromConfig {
     $driveRoot = "${driveUpper}:\"
     $ramRoot = if ([string]::IsNullOrEmpty($sub)) { $driveRoot } else { Join-Path $driveRoot $sub }
     $minFreePct = Resolve-AgyTestLowSpaceWarnPct -BuildConfig $bld
+    $warmupSettings = Resolve-AgyTestVmWarmupSettings -BuildConfig $bld -HasBuildObject:$hasBuildObj
 
     return [pscustomobject]@{
-        DriveRoot  = $driveRoot
-        RamRoot    = $ramRoot
-        MinFreePct = $minFreePct
+        DriveRoot       = $driveRoot
+        RamRoot         = $ramRoot
+        MinFreePct      = $minFreePct
+        VmWarmupEnabled = $warmupSettings.VmWarmupEnabled
+        VmWarmupMinMB   = $warmupSettings.VmWarmupMinMB
     }
 }
 
@@ -704,6 +800,8 @@ function Resolve-AgyTestRamTarget {
     $driveRoot = $null
     $configPath = Join-Path $crbDataDir 'config.json'
     $effectivePct = [Math]::Min(20, [Math]::Max(5, $MinFreePct))
+    $vmWarmupEnabled = $true
+    $vmWarmupMinMB = 256
 
     if (-not [string]::IsNullOrWhiteSpace($RamDiskRoot)) {
         $isOverride = $true
@@ -727,6 +825,9 @@ function Resolve-AgyTestRamTarget {
         if (-not $PSBoundParameters.ContainsKey('MinFreePct')) {
             $effectivePct = Read-AgyTestLowSpaceWarnPctFromConfigFile -ConfigPath $configPath -DefaultPct 10
         }
+        $warmupSettings = Read-AgyTestVmWarmupSettingsFromConfigFile -ConfigPath $configPath
+        $vmWarmupEnabled = [bool]$warmupSettings.VmWarmupEnabled
+        $vmWarmupMinMB = [int]$warmupSettings.VmWarmupMinMB
     }
     else {
         $resolvedCfg = Resolve-AgyTestActiveRamRootFromConfig -ConfigPath $configPath
@@ -738,6 +839,8 @@ function Resolve-AgyTestRamTarget {
         if (-not $PSBoundParameters.ContainsKey('MinFreePct')) {
             $effectivePct = [Math]::Min(20, [Math]::Max(5, [int]$resolvedCfg.MinFreePct))
         }
+        $vmWarmupEnabled = [bool]$resolvedCfg.VmWarmupEnabled
+        $vmWarmupMinMB = [int]$resolvedCfg.VmWarmupMinMB
     }
 
     if ([string]::IsNullOrWhiteSpace($ramRoot) -or (-not [System.IO.Directory]::Exists($ramRoot))) {
@@ -784,16 +887,19 @@ function Resolve-AgyTestRamTarget {
     }
 
     return [pscustomobject]@{
-        Available      = $true
-        IsOverride     = $isOverride
-        BlockingReason = $null
-        CrbDataDir     = $crbDataDir
-        RamRoot        = $ramRoot
-        DriveRoot      = $driveRoot
-        TestsDir       = $testsDir
-        LocksDir       = $locksDir
-        UserTestsDir   = $userTestsDir
-        UserKey        = $userKey
+        Available       = $true
+        IsOverride      = $isOverride
+        BlockingReason  = $null
+        CrbDataDir      = $crbDataDir
+        RamRoot         = $ramRoot
+        DriveRoot       = $driveRoot
+        TestsDir        = $testsDir
+        LocksDir        = $locksDir
+        UserTestsDir    = $userTestsDir
+        UserKey         = $userKey
+        MinFreeBytes    = $minFreeBytes
+        VmWarmupEnabled = $vmWarmupEnabled
+        VmWarmupMinMB   = $vmWarmupMinMB
     }
 }
 
@@ -876,7 +982,11 @@ function Enter-TestRamScratch {
         [Parameter(Mandatory = $false)][switch]$NoRamTemp,
         [Parameter(Mandatory = $false)][switch]$CiOnly,
         [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$RamDiskRoot = '',
-        [Parameter(Mandatory = $false)][switch]$Quiet
+        [Parameter(Mandatory = $false)][switch]$Quiet,
+        [Parameter(Mandatory = $true)][ValidateRange(0, 65536)][int]$EstimatedRamDiskMB,
+        [Parameter(Mandatory = $false)][ValidateRange(0, 65536)][int]$AdditionalRamTargetMB = 128,
+        [Parameter(Mandatory = $false)][ValidateRange(0, 65536)][int]$AdditionalRamMinMB = 128,
+        [Parameter(Mandatory = $false)][switch]$SkipMemWarmup
     )
 
     $existingAgyFixed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_FIXED_TEMP_DIR', 'Process')
@@ -895,40 +1005,56 @@ function Enter-TestRamScratch {
 
     if ($env:AGY_TEST_RAM_SCRATCH_ACTIVE -eq '1') {
         return [pscustomobject]@{
-            Active         = $false
-            Reentrant      = $true
-            TempDir        = $env:TEMP
-            FixedTempDir   = $fixedAgyTemp
-            RunDir         = $null
-            LockPath       = $null
-            RamRoot        = $null
-            UserTestsDir   = $null
-            LocksDir       = $null
-            CrbDataDir     = $null
-            Project        = $null
-            UserKey        = $null
-            FallbackReason = 'reentrant'
-            SavedEnv       = $null
+            Active          = $false
+            Reentrant       = $true
+            TempDir         = $env:TEMP
+            FixedTempDir    = $fixedAgyTemp
+            RunDir          = $null
+            LockPath        = $null
+            RamRoot         = $null
+            UserTestsDir    = $null
+            LocksDir        = $null
+            CrbDataDir      = $null
+            Project         = $null
+            UserKey         = $null
+            FallbackReason  = 'reentrant'
+            SavedEnv        = $null
+            WarmupShortfall = $false
+            MinAcceptMB     = [Nullable[int]]$null
+            TargetCommitMB  = [Nullable[int]]$null
+            VmWarmupSeconds = 0.0
+            VmWarmup        = $null
         }
     }
 
     $inactiveBase = {
-        param([string]$Reason)
+        param(
+            [string]$Reason,
+            [Nullable[int]]$MinAccept = $null,
+            [Nullable[int]]$TargetCommit = $null,
+            [double]$WarmupSec = 0.0,
+            [object]$WarmupObj = $null
+        )
         [pscustomobject]@{
-            Active         = $false
-            Reentrant      = $false
-            TempDir        = $origTemp
-            FixedTempDir   = $fixedAgyTemp
-            RunDir         = $null
-            LockPath       = $null
-            RamRoot        = $null
-            UserTestsDir   = $null
-            LocksDir       = $null
-            CrbDataDir     = $null
-            Project        = $null
-            UserKey        = $null
-            FallbackReason = $Reason
-            SavedEnv       = $null
+            Active          = $false
+            Reentrant       = $false
+            TempDir         = $origTemp
+            FixedTempDir    = $fixedAgyTemp
+            RunDir          = $null
+            LockPath        = $null
+            RamRoot         = $null
+            UserTestsDir    = $null
+            LocksDir        = $null
+            CrbDataDir      = $null
+            Project         = $null
+            UserKey         = $null
+            FallbackReason  = $Reason
+            SavedEnv        = $null
+            WarmupShortfall = $false
+            MinAcceptMB     = $MinAccept
+            TargetCommitMB  = $TargetCommit
+            VmWarmupSeconds = $WarmupSec
+            VmWarmup        = $WarmupObj
         }
     }
 
@@ -944,9 +1070,40 @@ function Enter-TestRamScratch {
             return (& $inactiveBase $target.BlockingReason)
         }
 
+        $volInfo = New-Object System.IO.DriveInfo($target.DriveRoot)
+        $requiredVolumeFreeBytes = [math]::Max([int64]$target.MinFreeBytes, [int64]$EstimatedRamDiskMB * 1MB)
+        if ((-not $volInfo.IsReady) -or ([int64]$volInfo.AvailableFreeSpace -lt $requiredVolumeFreeBytes)) {
+            return (& $inactiveBase 'low-free-space')
+        }
+
+        $ramDynCliffMarginMB = 256
+        $effMinAdditional = [math]::Min($AdditionalRamMinMB, $AdditionalRamTargetMB)
+        [int]$minAcceptMB = [math]::Max([int]$target.VmWarmupMinMB, $EstimatedRamDiskMB + $effMinAdditional + $ramDynCliffMarginMB)
+        [int]$targetCommitMB = [math]::Min(4096, [math]::Max(256, [math]::Max($minAcceptMB, $EstimatedRamDiskMB + $AdditionalRamTargetMB + $ramDynCliffMarginMB)))
+
+        $vmWarmupRes = $null
+        [double]$vmWarmupSeconds = 0.0
+        $hasWarmupFn = (Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup') -or ($null -ne (Get-Command 'Invoke-VmMemoryWarmup' -ErrorAction SilentlyContinue))
+        if ((-not $SkipMemWarmup) -and [bool]$target.VmWarmupEnabled -and $hasWarmupFn) {
+            $warmupSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $vmWarmupRes = Invoke-VmMemoryWarmup -TargetMB $targetCommitMB -Quiet:$Quiet
+            $warmupSw.Stop()
+            $vmWarmupSeconds = [math]::Round($warmupSw.Elapsed.TotalSeconds, 3)
+        }
+
+        if (($null -ne $vmWarmupRes) -and ($null -ne $vmWarmupRes.PSObject.Properties['FinalFreeCommitMB']) -and ($null -ne $vmWarmupRes.FinalFreeCommitMB)) {
+            [int64]$finalCommitMB = [int64]$vmWarmupRes.FinalFreeCommitMB
+            if ($finalCommitMB -lt $minAcceptMB) {
+                if (-not $Quiet) {
+                    Write-Host ("[TEST-RAM] Falling back to system TEMP: low VM free commit ({0} MiB free < {1} MiB minimum; target={2} MiB)." -f $finalCommitMB, $minAcceptMB, $targetCommitMB) -ForegroundColor Yellow
+                }
+                return (& $inactiveBase 'low-vm-commit' ([Nullable[int]]$minAcceptMB) ([Nullable[int]]$targetCommitMB) $vmWarmupSeconds $vmWarmupRes)
+            }
+        }
+
         $alloc = New-AgyTestRunLockAndDir -Target $target -ProjectName $ProjectName
         if (-not $alloc.Success) {
-            return (& $inactiveBase $alloc.FallbackReason)
+            return (& $inactiveBase $alloc.FallbackReason ([Nullable[int]]$minAcceptMB) ([Nullable[int]]$targetCommitMB) $vmWarmupSeconds $vmWarmupRes)
         }
         $runDir = $alloc.RunDir
         $lockPath = $alloc.LockPath
@@ -969,21 +1126,28 @@ function Enter-TestRamScratch {
         $env:AGY_TEST_RAM_SCRATCH_ACTIVE = '1'
         $env:PYTHONDONTWRITEBYTECODE = '1'
 
+        $warmupShortfall = ($null -ne $vmWarmupRes) -and ($null -ne $vmWarmupRes.PSObject.Properties['FinalFreeCommitMB']) -and ($null -ne $vmWarmupRes.FinalFreeCommitMB) -and ([int64]$vmWarmupRes.FinalFreeCommitMB -lt $targetCommitMB)
+
         return [pscustomobject]@{
-            Active         = $true
-            Reentrant      = $false
-            TempDir        = $runDir
-            FixedTempDir   = $fixedAgyTemp
-            RunDir         = $runDir
-            LockPath       = $lockPath
-            RamRoot        = $target.RamRoot
-            UserTestsDir   = $target.UserTestsDir
-            LocksDir       = $target.LocksDir
-            CrbDataDir     = $target.CrbDataDir
-            Project        = $alloc.SafeProject
-            UserKey        = $target.UserKey
-            FallbackReason = $null
-            SavedEnv       = $savedEnv
+            Active          = $true
+            Reentrant       = $false
+            TempDir         = $runDir
+            FixedTempDir    = $fixedAgyTemp
+            RunDir          = $runDir
+            LockPath        = $lockPath
+            RamRoot         = $target.RamRoot
+            UserTestsDir    = $target.UserTestsDir
+            LocksDir        = $target.LocksDir
+            CrbDataDir      = $target.CrbDataDir
+            Project         = $alloc.SafeProject
+            UserKey         = $target.UserKey
+            FallbackReason  = $null
+            SavedEnv        = $savedEnv
+            WarmupShortfall = $warmupShortfall
+            MinAcceptMB     = [Nullable[int]]$minAcceptMB
+            TargetCommitMB  = [Nullable[int]]$targetCommitMB
+            VmWarmupSeconds = $vmWarmupSeconds
+            VmWarmup        = $vmWarmupRes
         }
     }
     catch {

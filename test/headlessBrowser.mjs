@@ -1436,6 +1436,10 @@ export async function launchBrowser({
     '--remote-debugging-port=0',
     `--window-size=${viewport.width},${viewport.height}`,
     `--user-data-dir=${userDataDir}`,
+    '--disk-cache-size=1',
+    '--media-cache-size=1',
+    '--disable-gpu-shader-disk-cache',
+    '--disable-component-update',
     'about:blank',
   ];
 

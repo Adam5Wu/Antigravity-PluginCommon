@@ -88,7 +88,7 @@ try {
             Remove-Item Env:\CI -ErrorAction SilentlyContinue
             Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
 
-            $outerHandle = Enter-TestRamScratch -ProjectName 'PluginCommon-Unit' -MinFreeMB 1 -Quiet
+            $outerHandle = Enter-TestRamScratch -ProjectName 'PluginCommon-Unit' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True $outerHandle.Active 'Outer Enter-TestRamScratch should be active'
             Assert-True (-not $outerHandle.Reentrant) 'Outer handle should not be reentrant'
             Assert-Equal $outerHandle.FixedTempDir $origMockTemp 'FixedTempDir preserves original TEMP'
@@ -112,7 +112,7 @@ try {
             Assert-Equal $lockObj.runDir ([System.IO.Path]::GetFileName($outerHandle.RunDir)) 'Lock runDir leaf matches'
 
             # Re-entrant worker call must no-op without creating a second lock or altering *_FIXED_TEMP_DIR
-            $nestedHandle = Enter-TestRamScratch -ProjectName 'Nested-Worker' -MinFreeMB 1 -Quiet
+            $nestedHandle = Enter-TestRamScratch -ProjectName 'Nested-Worker' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True (-not $nestedHandle.Active) 'Nested handle Active must be false'
             Assert-True $nestedHandle.Reentrant 'Nested handle Reentrant must be true'
             Assert-Equal $nestedHandle.TempDir $outerHandle.RunDir 'Nested TempDir keeps outer runDir'
@@ -139,7 +139,7 @@ try {
             [void][System.IO.Directory]::CreateDirectory($preFixedCrb)
             $env:AGY_TEST_FIXED_TEMP_DIR = $preFixedAgy
             $env:CRB_TEST_FIXED_TEMP_DIR = $preFixedCrb
-            $hPreserved = Enter-TestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1 -Quiet
+            $hPreserved = Enter-TestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True $hPreserved.Active 'Enter-TestRamScratch active with pre-existing fixed temp'
             Assert-Equal $hPreserved.FixedTempDir $preFixedAgy 'FixedTempDir preserves existing AGY_TEST_FIXED_TEMP_DIR'
             Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $preFixedAgy 'AGY_TEST_FIXED_TEMP_DIR not clobbered'
@@ -214,15 +214,15 @@ try {
             & $writeCfg 'active' $null 1 $drive 'sub_fb'
 
             # Opt-out & CI skips
-            $hNoRam = Enter-TestRamScratch -ProjectName 'OptOut' -NoRamTemp -Quiet
+            $hNoRam = Enter-TestRamScratch -ProjectName 'OptOut' -EstimatedRamDiskMB 64 -NoRamTemp -Quiet
             Assert-True (-not $hNoRam.Active) '-NoRamTemp returns inactive handle'
             Assert-Equal $hNoRam.FallbackReason 'opted-out-or-ci' '-NoRamTemp fallback reason'
 
-            $hCiSwitch = Enter-TestRamScratch -ProjectName 'CiSwitch' -CiOnly -Quiet
+            $hCiSwitch = Enter-TestRamScratch -ProjectName 'CiSwitch' -EstimatedRamDiskMB 64 -CiOnly -Quiet
             Assert-True (-not $hCiSwitch.Active) '-CiOnly returns inactive handle'
 
             $env:CI = 'true'
-            $hCiEnv = Enter-TestRamScratch -ProjectName 'CiEnv' -Quiet
+            $hCiEnv = Enter-TestRamScratch -ProjectName 'CiEnv' -EstimatedRamDiskMB 64 -Quiet
             Assert-True (-not $hCiEnv.Active) 'CI=true returns inactive handle'
             Remove-Item Env:\CI -ErrorAction SilentlyContinue
 
@@ -235,7 +235,7 @@ try {
                 @{ state = 'active'; pending = $null; schema = 1; ltr = $drive; sub = 'tests' }
             )) {
                 & $writeCfg $badCfg.state $badCfg.pending $badCfg.schema $badCfg.ltr $badCfg.sub
-                $hBad = Enter-TestRamScratch -ProjectName 'BadCfg' -MinFreeMB 1 -Quiet
+                $hBad = Enter-TestRamScratch -ProjectName 'BadCfg' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
                 Assert-True (-not $hBad.Active) "Bad config must fall back (state=$($badCfg.state), ltr=$($badCfg.ltr), sub=$($badCfg.sub))"
             }
 
@@ -244,7 +244,7 @@ try {
             $availMB = [math]::Floor((New-Object System.IO.DriveInfo("${drive}:\")).AvailableFreeSpace / 1MB)
             if ($availMB -lt 1048575) {
                 $reqMB = [int][Math]::Min(1048576, $availMB + 65536)
-                $hLow = Enter-TestRamScratch -ProjectName 'LowSpace' -MinFreeMB $reqMB -Quiet
+                $hLow = Enter-TestRamScratch -ProjectName 'LowSpace' -MinFreeMB $reqMB -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
                 Assert-True (-not $hLow.Active) 'Low free space must fall back'
                 Assert-Equal $hLow.FallbackReason 'low-free-space' 'Low free space reason'
                 Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter '*.json')).Count 0 'Low free space creates no lock'
@@ -274,7 +274,7 @@ try {
                 }
             }
 
-            $hRace = Enter-TestRamScratch -ProjectName 'RaceCheck' -MinFreeMB 1 -Quiet
+            $hRace = Enter-TestRamScratch -ProjectName 'RaceCheck' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True (-not $hRace.Active) 'Publish-then-check must abort when pendingJob appears'
             Assert-Equal $hRace.FallbackReason 'config-changed-after-lock' 'Publish-then-check fallback reason'
             Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter '*.json')).Count 0 'Aborted lock file must be deleted'
@@ -339,7 +339,7 @@ try {
             # 1. Junction at <RamRoot>\tests
             $testsPath = Join-Path $ramRoot 'tests'
             New-Item -ItemType Junction -Path $testsPath -Target $juncTarget | Out-Null
-            $h1 = Enter-TestRamScratch -ProjectName 'Reparse1' -MinFreeMB 1 -Quiet
+            $h1 = Enter-TestRamScratch -ProjectName 'Reparse1' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True (-not $h1.Active) 'Junction at tests/ must fail'
             Assert-Equal $h1.FallbackReason 'tests-dir-missing-or-reparse' 'tests/ reparse reason'
             Remove-DirectoryReparseSafe -Path $testsPath
@@ -348,7 +348,7 @@ try {
             [void][System.IO.Directory]::CreateDirectory($testsPath)
             $locksPath = Join-Path $testsPath '.locks'
             New-Item -ItemType Junction -Path $locksPath -Target $juncTarget | Out-Null
-            $h2 = Enter-TestRamScratch -ProjectName 'Reparse2' -MinFreeMB 1 -Quiet
+            $h2 = Enter-TestRamScratch -ProjectName 'Reparse2' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True (-not $h2.Active) 'Junction at tests/.locks must fail'
             Assert-Equal $h2.FallbackReason 'locks-dir-missing-or-reparse' 'tests/.locks reparse reason'
             Remove-DirectoryReparseSafe -Path $locksPath
@@ -358,7 +358,7 @@ try {
             $userKey = Get-AgyTestSanitizedUserKey
             $userDir = Join-Path $testsPath $userKey
             New-Item -ItemType Junction -Path $userDir -Target $juncTarget | Out-Null
-            $h3 = Enter-TestRamScratch -ProjectName 'Reparse3' -MinFreeMB 1 -Quiet
+            $h3 = Enter-TestRamScratch -ProjectName 'Reparse3' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True (-not $h3.Active) 'Junction at tests/<userKey> must fail'
             Assert-Equal $h3.FallbackReason 'user-tests-dir-reparse' 'tests/<userKey> reparse reason'
             Assert-Equal (@(Get-ChildItem -LiteralPath $locksPath -Filter '*.json')).Count 0 'No lock left when user dir is reparse'
@@ -553,7 +553,7 @@ try {
                 $targetCheck = Resolve-AgyTestRamTarget
                 Assert-Equal ([bool]$targetCheck.Available) $expectedPass "Resolve-AgyTestRamTarget omitted -MinFreeMB for $($tc.Label)"
 
-                $activeHandle = Enter-TestRamScratch -ProjectName "Pct_$($tc.Label)" -Quiet
+                $activeHandle = Enter-TestRamScratch -ProjectName "Pct_$($tc.Label)" -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
                 Assert-Equal ([bool]$activeHandle.Active) $expectedPass "Enter-TestRamScratch omitted -MinFreeMB for $($tc.Label)"
                 if ($expectedPass) {
                     Exit-TestRamScratch -Handle $activeHandle -Quiet
@@ -572,7 +572,7 @@ try {
             $overrideTarget = Resolve-AgyTestRamTarget -RamDiskRoot $ramRoot
             Assert-Equal ([bool]$overrideTarget.Available) $overrideExpectedPass '-RamDiskRoot target respects config.json lowSpaceWarnPct'
 
-            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideRoot' -RamDiskRoot $ramRoot -Quiet
+            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideRoot' -RamDiskRoot $ramRoot -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-Equal ([bool]$activeHandle.Active) $overrideExpectedPass '-RamDiskRoot Enter-TestRamScratch respects config.json lowSpaceWarnPct'
             if ($overrideExpectedPass) {
                 Exit-TestRamScratch -Handle $activeHandle -Quiet
@@ -583,7 +583,7 @@ try {
             [System.IO.File]::Delete($cfgPath)
             $defaultMinBytes = [int64][math]::Ceiling([double]$totalBytes * (10 / 100.0))
             $defaultExpectedPass = ($totalBytes -gt 0) -and ($availBytes -ge $defaultMinBytes)
-            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideNoCfg' -RamDiskRoot $ramRoot -Quiet
+            $activeHandle = Enter-TestRamScratch -ProjectName 'Pct_OverrideNoCfg' -RamDiskRoot $ramRoot -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-Equal ([bool]$activeHandle.Active) $defaultExpectedPass '-RamDiskRoot without config.json defaults to 10%'
             if ($defaultExpectedPass) {
                 Exit-TestRamScratch -Handle $activeHandle -Quiet
@@ -593,14 +593,14 @@ try {
             # 3. Explicit -MinFreeMB overrides the percentage gate
             & $writeCfgWithPct $true 5 'active'
             if ($availMB -ge 1) {
-                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitPass' -MinFreeMB 1 -Quiet
+                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitPass' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
                 Assert-True $activeHandle.Active 'Explicit -MinFreeMB 1 passes when >= 1 MB free'
                 Exit-TestRamScratch -Handle $activeHandle -Quiet
                 $activeHandle = $null
             }
             if ($availMB -lt 1048575) {
                 $reqMB = [int][Math]::Min(1048576, $availMB + 65536)
-                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitFail' -MinFreeMB $reqMB -Quiet
+                $activeHandle = Enter-TestRamScratch -ProjectName 'ExplicitFail' -MinFreeMB $reqMB -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
                 Assert-True (-not $activeHandle.Active) 'Explicit -MinFreeMB above available space overrides 5% gate and falls back'
                 Assert-Equal $activeHandle.FallbackReason 'low-free-space' 'Explicit -MinFreeMB fallback reason'
                 $activeHandle = $null
@@ -753,6 +753,351 @@ try {
         Assert-Equal $wrapPayload.event 'test-lock-change' 'Wrapper uses test-lock-change event'
         Assert-Equal $wrapPayload.project 'UnitProj' 'Wrapper forwards project'
         Assert-Equal $wrapPayload.state 'idle' 'Wrapper forwards state'
+    }
+
+    Register-TestCase 'TestRamScratch: config.json vmWarmupEnabled, vmWarmupMinMB, and legacy vmWarmupTriggerMB migration' {
+        $caseDir = Join-Path $tempRoot 'ram_warmup_cfg'
+        $substBack = Join-Path $caseDir 'subst_back'
+        $crbData = Join-Path $caseDir 'crb_data'
+        foreach ($d in @($substBack, $crbData)) {
+            [void][System.IO.Directory]::CreateDirectory($d)
+        }
+
+        $envKeys = @('CACHED_RAM_BUILD_DATA_DIR', 'AGY_TEST_RAM_SCRATCH_ACTIVE', 'CI', 'GITHUB_ACTIONS')
+        $savedEnv = @{}
+        foreach ($k in $envKeys) {
+            $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
+        }
+
+        $drive = ''
+        try {
+            $drive = New-MockSubstDrive -TargetDir $substBack
+            $ramRoot = "${drive}:\vmcfg_root"
+            $locksDir = Join-Path $ramRoot 'tests\.locks'
+            [void][System.IO.Directory]::CreateDirectory($locksDir)
+
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $cfgPath = Join-Path $crbData 'config.json'
+            $env:CACHED_RAM_BUILD_DATA_DIR = $crbData
+            Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:\CI -ErrorAction SilentlyContinue
+            Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
+
+            $writeWarmupCfg = {
+                param([hashtable]$BuildFields)
+                $bld = [ordered]@{ rootSubfolder = 'vmcfg_root' }
+                foreach ($bk in $BuildFields.Keys) {
+                    $bld[$bk] = $BuildFields[$bk]
+                }
+                $json = (@{
+                    schemaVersion = 1
+                    state         = 'active'
+                    pendingJob    = $null
+                    volume        = @{ driveLetter = $drive }
+                    build         = $bld
+                } | ConvertTo-Json -Depth 4)
+                [System.IO.File]::WriteAllText($cfgPath, $json, $utf8NoBom)
+            }
+
+            # 1. Defaults when build object exists without vmWarmup* keys
+            & $writeWarmupCfg @{}
+            $tDefault = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-True $tDefault.Available 'Target available with default warmup config'
+            Assert-Equal ([bool]$tDefault.VmWarmupEnabled) $true 'VmWarmupEnabled defaults to true'
+            Assert-Equal ([int]$tDefault.VmWarmupMinMB) 512 'VmWarmupMinMB defaults to 512 when build object exists'
+            Assert-Equal ([int64]$tDefault.MinFreeBytes) (1L * 1MB) 'MinFreeBytes reflects -MinFreeMB'
+
+            # 2. Explicit vmWarmupEnabled=$false and vmWarmupMinMB
+            & $writeWarmupCfg @{ vmWarmupEnabled = $false; vmWarmupMinMB = 1024 }
+            $tExplicit = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([bool]$tExplicit.VmWarmupEnabled) $false 'Explicit vmWarmupEnabled=false respected'
+            Assert-Equal ([int]$tExplicit.VmWarmupMinMB) 1024 'Explicit vmWarmupMinMB=1024 respected'
+
+            # 3. Clamping of out-of-range vmWarmupMinMB [256..65536]
+            & $writeWarmupCfg @{ vmWarmupMinMB = 128 }
+            $tLowClamp = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tLowClamp.VmWarmupMinMB) 256 'vmWarmupMinMB < 256 clamped to 256'
+
+            & $writeWarmupCfg @{ vmWarmupMinMB = 99999 }
+            $tHighClamp = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tHighClamp.VmWarmupMinMB) 65536 'vmWarmupMinMB > 65536 clamped to 65536'
+
+            # 4. Legacy vmWarmupTriggerMB migration (including < 256 floor and non-bool check)
+            & $writeWarmupCfg @{ vmWarmupTriggerMB = 1024 }
+            $tMig = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tMig.VmWarmupMinMB) 1024 'Legacy vmWarmupTriggerMB=1024 migrates to 1024'
+
+            & $writeWarmupCfg @{ vmWarmupTriggerMB = 128 }
+            $tMigFloor = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tMigFloor.VmWarmupMinMB) 256 'Legacy vmWarmupTriggerMB=128 migrates with 256 floor'
+
+            & $writeWarmupCfg @{ vmWarmupTriggerMB = $true }
+            $tMigBool = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tMigBool.VmWarmupMinMB) 512 'Boolean vmWarmupTriggerMB ignored and falls back to 512'
+
+            & $writeWarmupCfg @{ vmWarmupMinMB = 768; vmWarmupTriggerMB = 1536 }
+            $tBoth = Resolve-AgyTestRamTarget -MinFreeMB 1
+            Assert-Equal ([int]$tBoth.VmWarmupMinMB) 768 'Explicit vmWarmupMinMB takes precedence over legacy vmWarmupTriggerMB'
+
+            # 5. -RamDiskRoot override reads config.json when present and defaults to ($true, 256) when missing/no-build
+            & $writeWarmupCfg @{ vmWarmupEnabled = $false; vmWarmupMinMB = 800 }
+            $tOvWithCfg = Resolve-AgyTestRamTarget -MinFreeMB 1 -RamDiskRoot $ramRoot
+            Assert-Equal ([bool]$tOvWithCfg.VmWarmupEnabled) $false '-RamDiskRoot reads vmWarmupEnabled from config.json'
+            Assert-Equal ([int]$tOvWithCfg.VmWarmupMinMB) 800 '-RamDiskRoot reads vmWarmupMinMB from config.json'
+
+            [System.IO.File]::WriteAllText($cfgPath, '{"schemaVersion":1,"state":"unmounted"}', $utf8NoBom)
+            $tOvNoBuild = Resolve-AgyTestRamTarget -MinFreeMB 1 -RamDiskRoot $ramRoot
+            Assert-Equal ([bool]$tOvNoBuild.VmWarmupEnabled) $true 'Missing build object defaults VmWarmupEnabled to true'
+            Assert-Equal ([int]$tOvNoBuild.VmWarmupMinMB) 256 'Missing build object defaults VmWarmupMinMB to 256'
+
+            [System.IO.File]::Delete($cfgPath)
+            $tOvMissing = Resolve-AgyTestRamTarget -MinFreeMB 1 -RamDiskRoot $ramRoot
+            Assert-Equal ([bool]$tOvMissing.VmWarmupEnabled) $true 'Missing config.json defaults VmWarmupEnabled to true'
+            Assert-Equal ([int]$tOvMissing.VmWarmupMinMB) 256 'Missing config.json defaults VmWarmupMinMB to 256'
+        }
+        finally {
+            foreach ($k in $envKeys) {
+                if ($null -eq $savedEnv[$k]) {
+                    [System.Environment]::SetEnvironmentVariable($k, $null, 'Process')
+                }
+                else {
+                    [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+                }
+            }
+            Remove-MockSubstDrive -DriveLetter $drive
+        }
+    }
+
+    Register-TestCase 'TestRamScratch: -AdditionalRamTargetMB, -AdditionalRamMinMB, -SkipMemWarmup, low-vm-commit fallback, and WarmupShortfall' {
+        $caseDir = Join-Path $tempRoot 'ram_warmup_gate'
+        $substBack = Join-Path $caseDir 'subst_back'
+        $crbData = Join-Path $caseDir 'crb_data'
+        $origMockTemp = Join-Path $caseDir 'orig_temp'
+        foreach ($d in @($substBack, $crbData, $origMockTemp)) {
+            [void][System.IO.Directory]::CreateDirectory($d)
+        }
+
+        $envKeys = @(
+            'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
+            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_RAM_SCRATCH_ACTIVE', 'PYTHONDONTWRITEBYTECODE',
+            'CI', 'GITHUB_ACTIONS'
+        )
+        $savedEnv = @{}
+        foreach ($k in $envKeys) {
+            $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, 'Process')
+        }
+
+        $origWarmupCmd = Get-Command 'Invoke-VmMemoryWarmup' -ErrorAction SilentlyContinue
+        $origWarmupFn = if ($null -ne $origWarmupCmd -and $origWarmupCmd.CommandType -eq 'Function') { ${function:Invoke-VmMemoryWarmup} } else { $null }
+        $drive = ''
+        $activeHandle = $null
+        try {
+            $drive = New-MockSubstDrive -TargetDir $substBack
+            $ramRoot = "${drive}:\gate_root"
+            $locksDir = Join-Path $ramRoot 'tests\.locks'
+            [void][System.IO.Directory]::CreateDirectory($locksDir)
+
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $cfgPath = Join-Path $crbData 'config.json'
+            $writeGateCfg = {
+                param([bool]$Enabled, [int]$MinMB)
+                $json = (@{
+                    schemaVersion = 1
+                    state         = 'active'
+                    pendingJob    = $null
+                    volume        = @{ driveLetter = $drive }
+                    build         = @{
+                        rootSubfolder   = 'gate_root'
+                        vmWarmupEnabled = $Enabled
+                        vmWarmupMinMB   = $MinMB
+                    }
+                } | ConvertTo-Json -Depth 4)
+                [System.IO.File]::WriteAllText($cfgPath, $json, $utf8NoBom)
+            }
+
+            $env:CACHED_RAM_BUILD_DATA_DIR = $crbData
+            $env:TEMP = $origMockTemp
+            $env:TMP = $origMockTemp
+            Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:\CI -ErrorAction SilentlyContinue
+            Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
+
+            $script:WarmupMockCalls = New-Object System.Collections.Generic.List[int]
+            $script:WarmupMockFinalCommitMB = 2048L
+            $script:WarmupMockReason = 'SufficientHeadroom'
+            Set-Item -Path 'Function:\Invoke-VmMemoryWarmup' -Value {
+                param(
+                    [int]$TargetMB = 2048,
+                    [switch]$Quiet
+                )
+                $null = $Quiet
+                $script:WarmupMockCalls.Add($TargetMB)
+                return [pscustomobject]@{
+                    Triggered         = $true
+                    Ramped            = $false
+                    TargetMet         = ($script:WarmupMockFinalCommitMB -ge $TargetMB)
+                    Reason            = $script:WarmupMockReason
+                    HotAddedMB        = 0L
+                    ElapsedSec        = 0.01
+                    InitialFreeMB     = $script:WarmupMockFinalCommitMB
+                    FinalFreeCommitMB = $script:WarmupMockFinalCommitMB
+                    FinalTotalPhysMB  = 4096L
+                    MaxMemMB          = 8192L
+                    EmergencyReleases = 0
+                }
+            }
+
+            & $writeGateCfg $true 512
+
+            # 1. -SkipMemWarmup bypasses Invoke-VmMemoryWarmup completely
+            $script:WarmupMockCalls.Clear()
+            $activeHandle = Enter-TestRamScratch -ProjectName 'SkipWarmup' -MinFreeMB 1 -EstimatedRamDiskMB 128 -AdditionalRamTargetMB 512 -AdditionalRamMinMB 256 -SkipMemWarmup -Quiet
+            Assert-True $activeHandle.Active '-SkipMemWarmup activates scratch'
+            Assert-Equal $script:WarmupMockCalls.Count 0 '-SkipMemWarmup must not invoke Invoke-VmMemoryWarmup'
+            Assert-Equal ([bool]$activeHandle.WarmupShortfall) $false 'WarmupShortfall is false when skipped'
+            Assert-True ($null -eq $activeHandle.VmWarmup) 'VmWarmup is null when skipped'
+            Exit-TestRamScratch -Handle $activeHandle -Quiet
+            $activeHandle = $null
+
+            # 2. vmWarmupEnabled=false in config.json bypasses Invoke-VmMemoryWarmup
+            & $writeGateCfg $false 512
+            $script:WarmupMockCalls.Clear()
+            $activeHandle = Enter-TestRamScratch -ProjectName 'CfgDisabled' -MinFreeMB 1 -EstimatedRamDiskMB 128 -AdditionalRamTargetMB 512 -AdditionalRamMinMB 256 -Quiet
+            Assert-True $activeHandle.Active 'vmWarmupEnabled=false activates scratch'
+            Assert-Equal $script:WarmupMockCalls.Count 0 'vmWarmupEnabled=false must not invoke Invoke-VmMemoryWarmup'
+            Exit-TestRamScratch -Handle $activeHandle -Quiet
+            $activeHandle = $null
+
+            # 3. Target met: minAccept = max(512, 128+256+256)=640, target = min(4096, max(256, max(640, 128+512+256)))=896
+            & $writeGateCfg $true 512
+            $script:WarmupMockCalls.Clear()
+            $script:WarmupMockFinalCommitMB = 1024L
+            $script:WarmupMockReason = 'SufficientHeadroom'
+            $activeHandle = Enter-TestRamScratch -ProjectName 'TargetMet' -MinFreeMB 1 -EstimatedRamDiskMB 128 -AdditionalRamTargetMB 512 -AdditionalRamMinMB 256 -Quiet
+            Assert-True $activeHandle.Active 'Scratch active when FinalFreeCommitMB >= TargetCommitMB'
+            Assert-Equal $script:WarmupMockCalls.Count 1 'Invoke-VmMemoryWarmup called once'
+            Assert-Equal $script:WarmupMockCalls[0] 896 'Invoke-VmMemoryWarmup received expected TargetCommitMB'
+            Assert-Equal ([int]$activeHandle.MinAcceptMB) 640 'Handle reports MinAcceptMB=640'
+            Assert-Equal ([int]$activeHandle.TargetCommitMB) 896 'Handle reports TargetCommitMB=896'
+            Assert-Equal ([bool]$activeHandle.WarmupShortfall) $false 'WarmupShortfall false when FinalFreeCommitMB >= TargetCommitMB'
+            Assert-True ($null -ne $activeHandle.VmWarmup) 'VmWarmup object attached to handle'
+            Assert-True ($activeHandle.VmWarmupSeconds -ge 0.0) 'VmWarmupSeconds populated'
+            Exit-TestRamScratch -Handle $activeHandle -Quiet
+            $activeHandle = $null
+
+            # 4. WarmupShortfall: MinAcceptMB <= FinalFreeCommitMB < TargetCommitMB
+            $script:WarmupMockCalls.Clear()
+            $script:WarmupMockFinalCommitMB = 700L
+            $script:WarmupMockReason = 'AtVmCeiling'
+            $activeHandle = Enter-TestRamScratch -ProjectName 'Shortfall' -MinFreeMB 1 -EstimatedRamDiskMB 128 -AdditionalRamTargetMB 512 -AdditionalRamMinMB 256 -Quiet
+            Assert-True $activeHandle.Active 'Scratch remains active on WarmupShortfall above MinAcceptMB'
+            Assert-Equal ([bool]$activeHandle.WarmupShortfall) $true 'WarmupShortfall true when FinalFreeCommitMB < TargetCommitMB'
+            Assert-Equal ([int]$activeHandle.MinAcceptMB) 640 'WarmupShortfall MinAcceptMB'
+            Assert-Equal ([int]$activeHandle.TargetCommitMB) 896 'WarmupShortfall TargetCommitMB'
+            Exit-TestRamScratch -Handle $activeHandle -Quiet
+            $activeHandle = $null
+
+            # 5. low-vm-commit fallback (non-throwing): FinalFreeCommitMB < MinAcceptMB
+            $script:WarmupMockCalls.Clear()
+            $script:WarmupMockFinalCommitMB = 400L
+            $script:WarmupMockReason = 'Stalled'
+            $lowCommitHandle = Enter-TestRamScratch -ProjectName 'LowVmCommit' -MinFreeMB 1 -EstimatedRamDiskMB 128 -AdditionalRamTargetMB 512 -AdditionalRamMinMB 256 -Quiet
+            Assert-True (-not $lowCommitHandle.Active) 'low-vm-commit falls back without throwing'
+            Assert-Equal $lowCommitHandle.FallbackReason 'low-vm-commit' 'FallbackReason is low-vm-commit'
+            Assert-Equal ([int]$lowCommitHandle.MinAcceptMB) 640 'low-vm-commit MinAcceptMB populated'
+            Assert-Equal ([int]$lowCommitHandle.TargetCommitMB) 896 'low-vm-commit TargetCommitMB populated'
+            Assert-True ($null -ne $lowCommitHandle.VmWarmup) 'low-vm-commit VmWarmup populated'
+            Assert-Equal ([int64]$lowCommitHandle.VmWarmup.FinalFreeCommitMB) 400L 'low-vm-commit VmWarmup FinalFreeCommitMB preserved'
+            Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter '*.json')).Count 0 'low-vm-commit creates no lock file'
+            Assert-Equal $env:TEMP $origMockTemp 'TEMP stays original on low-vm-commit fallback'
+
+            # 6. AdditionalRamMinMB > AdditionalRamTargetMB is clamped to AdditionalRamTargetMB
+            [System.IO.File]::Delete($cfgPath)
+            $script:WarmupMockCalls.Clear()
+            $script:WarmupMockFinalCommitMB = 600L
+            $activeHandle = Enter-TestRamScratch -ProjectName 'ClampMinAdd' -MinFreeMB 1 -RamDiskRoot $ramRoot -EstimatedRamDiskMB 64 -AdditionalRamTargetMB 128 -AdditionalRamMinMB 512 -Quiet
+            Assert-True $activeHandle.Active 'Clamped AdditionalRamMinMB scratch active'
+            Assert-Equal $script:WarmupMockCalls[0] 448 'AdditionalRamMinMB clamped to AdditionalRamTargetMB (64+128+256=448)'
+            Assert-Equal ([int]$activeHandle.MinAcceptMB) 448 'Clamped MinAcceptMB=448'
+            Assert-Equal ([int]$activeHandle.TargetCommitMB) 448 'Clamped TargetCommitMB=448'
+            Exit-TestRamScratch -Handle $activeHandle -Quiet
+            $activeHandle = $null
+        }
+        finally {
+            if ($null -ne $activeHandle -and $activeHandle.Active) {
+                try { Exit-TestRamScratch -Handle $activeHandle -Quiet } catch {}
+            }
+            if ($null -ne $origWarmupFn) {
+                Set-Item -Path 'Function:\Invoke-VmMemoryWarmup' -Value $origWarmupFn
+            }
+            else {
+                Remove-Item -Path 'Function:\Invoke-VmMemoryWarmup' -ErrorAction SilentlyContinue
+            }
+            foreach ($k in $envKeys) {
+                if ($null -eq $savedEnv[$k]) {
+                    [System.Environment]::SetEnvironmentVariable($k, $null, 'Process')
+                }
+                else {
+                    [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
+                }
+            }
+            Remove-MockSubstDrive -DriveLetter $drive
+        }
+    }
+
+    Register-TestCase 'TestRamScratch: New-Module local binding ignores pre-existing global:Invoke-VmMemoryWarmup' {
+        $scratchModulePath = Join-Path $repoRoot 'ps\TestRamScratch.ps1'
+        $psIso = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $null = $psIso.AddScript({
+                param([string]$ScratchPath)
+                Set-StrictMode -Version Latest
+                $ErrorActionPreference = 'Stop'
+
+                function global:Invoke-VmMemoryWarmup { 'GLOBAL_MOCK' }
+                try {
+                    $beforeGlobal = & ${function:global:Invoke-VmMemoryWarmup}
+                    $modProbe = New-Module -ReturnResult -ScriptBlock {
+                        param([string]$PathToScratch)
+                        . $PathToScratch
+                        $hasLocal = Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup'
+                        $res = Invoke-VmMemoryWarmup -TargetMB 64 -OverrideDynamicMemoryEnabled $false -Quiet
+                        Export-ModuleMember -Function @()
+                        return [pscustomobject]@{
+                            HasLocal = [bool]$hasLocal
+                            Reason   = [string]$res.Reason
+                        }
+                    } -ArgumentList $ScratchPath
+                    $afterGlobal = & ${function:global:Invoke-VmMemoryWarmup}
+                    return [pscustomobject]@{
+                        BeforeGlobal = [string]$beforeGlobal
+                        HasLocal     = [bool]$modProbe.HasLocal
+                        Reason       = [string]$modProbe.Reason
+                        AfterGlobal  = [string]$afterGlobal
+                    }
+                }
+                finally {
+                    Remove-Item -Path 'Function:\Invoke-VmMemoryWarmup' -ErrorAction SilentlyContinue
+                }
+            }).AddArgument($scratchModulePath)
+
+            $probeOut = $psIso.Invoke() | Select-Object -First 1
+            if ($psIso.HadErrors) {
+                $errMsgs = @($psIso.Streams.Error | ForEach-Object { $_.ToString() }) -join '; '
+                throw "Isolated New-Module probe failed: $errMsgs"
+            }
+            Assert-True ($null -ne $probeOut) 'Isolated New-Module probe returned result'
+            Assert-Equal $probeOut.BeforeGlobal 'GLOBAL_MOCK' 'Global mock active before New-Module'
+            Assert-True $probeOut.HasLocal 'Function:\local:Invoke-VmMemoryWarmup must be bound inside New-Module even when global mock exists'
+            Assert-Equal $probeOut.Reason 'DynamicMemoryDisabled' 'Local Invoke-VmMemoryWarmup inside New-Module executes real implementation'
+            Assert-Equal $probeOut.AfterGlobal 'GLOBAL_MOCK' 'Global mock remains intact outside module'
+        }
+        finally {
+            $psIso.Dispose()
+        }
     }
 
     Invoke-RegisteredTestCases -Salt 'Test-PluginCommonScratch'

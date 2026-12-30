@@ -5,6 +5,7 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Unified Hyper-V memory warm-up helper `ps/VmMemoryWarmup.ps1`, proportional commit-aware RAMDisk test scratch sizing and low-commit fallback in `ps/TestRamScratch.ps1`, crash-safe cross-repo test-run queueing and commit-gated browser dispatch in `test/TestRunnerCore.ps1`, and cache-capped Chromium launch flags in `test/headlessBrowser.mjs`.
 - Shared side-pane theme tokens stylesheet `ui/themeTokens.css` mapping host CSS custom properties, light and dark semantic defaults, typography, radii, and utility classes.
 - Zero-dependency screenshot capture and side-by-side canvas composition harness `test/screenshotHarness.mjs` (parseScreenshotArgs, capturePanelThemes, composeSideBySidePng, assertValidPngBuffer) plus calibrated `HOST_THEME_PALETTES` in `test/headlessBrowser.mjs`.
 - Shared PowerShell test assertion and fail-closed ordered execution module `test/TestAssertions.ps1` (Initialize-TestSuiteState, Assert-True, Assert-Equal, Assert-Throws, Register-TestCase, Invoke-TestCase, Invoke-RegisteredTestCases, Complete-TestSuite) adopted across all PluginCommon PowerShell suites.

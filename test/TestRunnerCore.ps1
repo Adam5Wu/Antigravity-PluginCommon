@@ -16,6 +16,11 @@ if ([System.IO.File]::Exists($script:TestRunnerRamScratchPath)) {
     . $script:TestRunnerRamScratchPath
 }
 
+$script:TestRunnerVmWarmupPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'ps\VmMemoryWarmup.ps1'
+if ((-not (Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup')) -and [System.IO.File]::Exists($script:TestRunnerVmWarmupPath)) {
+    . $script:TestRunnerVmWarmupPath
+}
+
 function New-AgyProcessStartInfo {
     [CmdletBinding()]
     param(
@@ -1161,6 +1166,237 @@ function Resolve-AgyTestMaxWorkers {
     return [int][Math]::Max(1, [int]$effectiveCores - $reserve)
 }
 
+function Read-AgyTestQueueHolderInfo {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$InfoName
+    )
+
+    $project = '<unknown>'
+    $holderPid = '<unknown>'
+    $mmf = $null
+    $accessor = $null
+    try {
+        $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($InfoName, [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+        $accessor = $mmf.CreateViewAccessor(0, 4096, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        $len = $accessor.ReadInt32(0)
+        if ($len -ge 4 -and $len -le 4092) {
+            $buf = New-Object byte[] $len
+            $readCount = $accessor.ReadArray(4, $buf, 0, $len)
+            if ($readCount -eq $len) {
+                $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+                $jsonText = $utf8Strict.GetString($buf)
+                $info = $jsonText | ConvertFrom-Json
+                if ($null -ne $info) {
+                    $projProp = $info.PSObject.Properties['project']
+                    if ($null -ne $projProp -and (-not [string]::IsNullOrWhiteSpace([string]$projProp.Value))) {
+                        $project = [string]$projProp.Value
+                    }
+                    $pidProp = $info.PSObject.Properties['pid']
+                    if ($null -ne $pidProp -and ($null -ne $pidProp.Value)) {
+                        $holderPid = [string]$pidProp.Value
+                    }
+                }
+            }
+        }
+    }
+    catch {}
+    finally {
+        if ($null -ne $accessor) { try { $accessor.Dispose() } catch {} }
+        if ($null -ne $mmf) { try { $mmf.Dispose() } catch {} }
+    }
+
+    return [pscustomobject]@{
+        Project = $project
+        Pid     = $holderPid
+    }
+}
+
+function Enter-AgyTestRunQueue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)][string]$ProjectName = '',
+        [Parameter(Mandatory = $false)][string]$MutexName = 'Local\Antigravity-TestRun-Queue',
+        [Parameter(Mandatory = $false)][ValidateRange(1, 86400)][int]$TimeoutSec = 600,
+        [Parameter(Mandatory = $false)][switch]$NoTestQueue,
+        [Parameter(Mandatory = $false)][switch]$CiOnly,
+        [Parameter(Mandatory = $false)][switch]$Quiet
+    )
+
+    $effMutexName = if ([string]::IsNullOrWhiteSpace($MutexName)) { 'Local\Antigravity-TestRun-Queue' } else { $MutexName.Trim() }
+    $infoName = "$effMutexName-Info"
+
+    if ($NoTestQueue -or $CiOnly -or $env:CI -eq 'true' -or $env:GITHUB_ACTIONS -eq 'true' -or $env:AGY_TEST_QUEUE_HELD -eq '1') {
+        return [pscustomobject]@{
+            Held             = $false
+            Mutex            = $null
+            MemoryMappedFile = $null
+            MutexName        = $effMutexName
+            InfoName         = $infoName
+            WaitSeconds      = 0.0
+            Abandoned        = $false
+            SavedQueueHeld   = $null
+        }
+    }
+
+    $mutex = New-Object System.Threading.Mutex($false, $effMutexName)
+    $acquired = $false
+    $abandoned = $false
+    $waitSeconds = 0.0
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    try {
+        try {
+            $acquired = $mutex.WaitOne(0)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+            $abandoned = $true
+        }
+
+        if (-not $acquired) {
+            $nextLogSec = 0.0
+            $timeoutMs = [double]$TimeoutSec * 1000.0
+            while (-not $acquired) {
+                $elapsedSec = $waitSw.Elapsed.TotalSeconds
+                if ($elapsedSec -ge $nextLogSec) {
+                    if (-not $Quiet) {
+                        $holder = Read-AgyTestQueueHolderInfo -InfoName $infoName
+                        Write-Host ("[test-queue] Waiting for active test run: {0} (PID {1}, elapsed {2}s)..." -f $holder.Project, $holder.Pid, [int][math]::Floor($elapsedSec)) -ForegroundColor Yellow
+                    }
+                    $nextLogSec = $elapsedSec + 15.0
+                }
+
+                $remainingMs = [int][math]::Ceiling($timeoutMs - $waitSw.Elapsed.TotalMilliseconds)
+                if ($remainingMs -le 0) {
+                    break
+                }
+                $sliceMs = [math]::Min(1000, $remainingMs)
+                try {
+                    $acquired = $mutex.WaitOne($sliceMs)
+                }
+                catch [System.Threading.AbandonedMutexException] {
+                    $acquired = $true
+                    $abandoned = $true
+                }
+            }
+            if ($acquired) {
+                $waitSeconds = [math]::Max(0.001, [math]::Round($waitSw.Elapsed.TotalSeconds, 3))
+            }
+        }
+    }
+    catch {
+        if ($acquired) {
+            try { $mutex.ReleaseMutex() } catch {}
+        }
+        try { $mutex.Dispose() } catch {}
+        throw
+    }
+
+    if (-not $acquired) {
+        try { $mutex.Dispose() } catch {}
+        throw "Timed out after ${TimeoutSec}s waiting for test queue mutex '$effMutexName'."
+    }
+
+    $mmf = $null
+    $accessor = $null
+    try {
+        $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateOrOpen($infoName, 4096)
+        $accessor = $mmf.CreateViewAccessor(0, 4096, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::ReadWrite)
+        try {
+            $effProject = if ([string]::IsNullOrWhiteSpace($ProjectName)) { 'test' } else { $ProjectName.Trim() }
+            $payloadObj = [ordered]@{
+                pid          = [int]$PID
+                project      = $effProject
+                startedAtUtc = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+            }
+            $jsonText = $payloadObj | ConvertTo-Json -Depth 2 -Compress
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            $jsonBytes = $utf8NoBom.GetBytes($jsonText)
+            if ($jsonBytes.Length -gt 4092) {
+                $payloadObj['project'] = $effProject.Substring(0, [math]::Min(128, $effProject.Length))
+                $jsonText = $payloadObj | ConvertTo-Json -Depth 2 -Compress
+                $jsonBytes = $utf8NoBom.GetBytes($jsonText)
+            }
+            $accessor.Write(0, [int]$jsonBytes.Length)
+            if ($jsonBytes.Length -gt 0) {
+                $accessor.WriteArray(4, $jsonBytes, 0, $jsonBytes.Length)
+            }
+        }
+        finally {
+            if ($null -ne $accessor) { try { $accessor.Dispose() } catch {} }
+        }
+    }
+    catch {
+        if ($null -ne $mmf) { try { $mmf.Dispose() } catch {} }
+        try { $mutex.ReleaseMutex() } catch {}
+        try { $mutex.Dispose() } catch {}
+        throw
+    }
+
+    $savedQueueHeld = [System.Environment]::GetEnvironmentVariable('AGY_TEST_QUEUE_HELD', 'Process')
+    [System.Environment]::SetEnvironmentVariable('AGY_TEST_QUEUE_HELD', '1', 'Process')
+
+    return [pscustomobject]@{
+        Held             = $true
+        Mutex            = $mutex
+        MemoryMappedFile = $mmf
+        MutexName        = $effMutexName
+        InfoName         = $infoName
+        WaitSeconds      = $waitSeconds
+        Abandoned        = $abandoned
+        SavedQueueHeld   = $savedQueueHeld
+    }
+}
+
+function Exit-AgyTestRunQueue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)][AllowNull()][object]$Handle = $null
+    )
+
+    if ($null -eq $Handle) {
+        return
+    }
+    $heldProp = $Handle.PSObject.Properties['Held']
+    if ($null -eq $heldProp -or (-not [bool]$heldProp.Value)) {
+        return
+    }
+
+    if ($Handle.PSObject.Properties['SavedQueueHeld']) {
+        [System.Environment]::SetEnvironmentVariable('AGY_TEST_QUEUE_HELD', $Handle.SavedQueueHeld, 'Process')
+    }
+
+    $mmf = $null
+    if ($Handle.PSObject.Properties['MemoryMappedFile']) {
+        $mmf = $Handle.MemoryMappedFile
+    }
+    if ($null -ne $mmf) {
+        try {
+            $acc = $mmf.CreateViewAccessor(0, 4, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Write)
+            try {
+                $acc.Write(0, [int]0)
+            }
+            finally {
+                if ($null -ne $acc) { try { $acc.Dispose() } catch {} }
+            }
+        }
+        catch {}
+    }
+
+    $mutex = $null
+    if ($Handle.PSObject.Properties['Mutex']) {
+        $mutex = $Handle.Mutex
+    }
+    if ($null -ne $mutex) {
+        try { $mutex.ReleaseMutex() } catch {}
+        try { $mutex.Dispose() } catch {}
+    }
+    if ($null -ne $mmf) {
+        try { $mmf.Dispose() } catch {}
+    }
+}
+
 function Invoke-AgyTestSuiteMatrix {
     [CmdletBinding(PositionalBinding = $false)]
     param(
@@ -1187,7 +1423,13 @@ function Invoke-AgyTestSuiteMatrix {
         [Parameter(Mandatory = $false)][double]$MinParallelUtilization = 0.85,
         [Parameter(Mandatory = $false)][switch]$FailFast,
         [Parameter(Mandatory = $false)][string[]]$DrivePool = @(),
+        [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$ResolveDrivePool = $null,
         [Parameter(Mandatory = $false)][string]$DrivePoolEnvVar = 'CRB_TEST_DRIVE_POOL',
+        [Parameter(Mandatory = $false)][ValidateRange(1, 86400)][int]$TestQueueTimeoutSec = 600,
+        [Parameter(Mandatory = $false)][switch]$NoTestQueue,
+        [Parameter(Mandatory = $false)][string]$TestQueueMutexName = 'Local\Antigravity-TestRun-Queue',
+        [Parameter(Mandatory = $false)][ValidateRange(1, 64)][int]$MaxBrowserWorkers = 2,
+        [Parameter(Mandatory = $false)][switch]$SkipMemWarmup,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$ResolveSuiteCommand = $null,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$OnBeforeRun = $null,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$OnSuiteComplete = $null
@@ -1200,6 +1442,35 @@ function Invoke-AgyTestSuiteMatrix {
         -ExcludeNames $ExcludeNames `
         -CiOnly:$CiOnly
 
+    $effQueueTimeoutSec = $TestQueueTimeoutSec
+    if (-not $PSBoundParameters.ContainsKey('TestQueueTimeoutSec')) {
+        $rawQueueTimeout = [System.Environment]::GetEnvironmentVariable('AGY_TEST_QUEUE_TIMEOUT_SEC', 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($rawQueueTimeout)) {
+            $parsedQueueTimeout = 0
+            if ([int]::TryParse($rawQueueTimeout.Trim(), [ref]$parsedQueueTimeout) -and $parsedQueueTimeout -ge 1 -and $parsedQueueTimeout -le 86400) {
+                $effQueueTimeoutSec = $parsedQueueTimeout
+            }
+        }
+    }
+
+    $effMaxBrowserWorkers = $MaxBrowserWorkers
+    if (-not $PSBoundParameters.ContainsKey('MaxBrowserWorkers')) {
+        $rawMaxBrowser = [System.Environment]::GetEnvironmentVariable('AGY_TEST_MAX_BROWSER_WORKERS', 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($rawMaxBrowser)) {
+            $parsedMaxBrowser = 0
+            if ([int]::TryParse($rawMaxBrowser.Trim(), [ref]$parsedMaxBrowser) -and $parsedMaxBrowser -ge 1 -and $parsedMaxBrowser -le 64) {
+                $effMaxBrowserWorkers = $parsedMaxBrowser
+            }
+        }
+    }
+
+    $effSkipMemWarmup = if ($PSBoundParameters.ContainsKey('SkipMemWarmup')) {
+        [bool]$SkipMemWarmup
+    }
+    else {
+        ([System.Environment]::GetEnvironmentVariable('AGY_TEST_SKIP_MEM_WARMUP', 'Process') -eq '1')
+    }
+
     $savedOrder = [System.Environment]::GetEnvironmentVariable('AGY_TEST_ORDER', 'Process')
     $savedSeed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_SEED', 'Process')
     $savedModCache = [System.Environment]::GetEnvironmentVariable('PSModuleAnalysisCachePath', 'Process')
@@ -1207,7 +1478,11 @@ function Invoke-AgyTestSuiteMatrix {
     $savedBrowser = [System.Environment]::GetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', 'Process')
     $savedNodePath = [System.Environment]::GetEnvironmentVariable('AGY_NODE_PATH', 'Process')
     $savedSidecarLoader = [System.Environment]::GetEnvironmentVariable('SIDECAR_SDK_LOADER', 'Process')
+    $savedQueueHeld = [System.Environment]::GetEnvironmentVariable('AGY_TEST_QUEUE_HELD', 'Process')
 
+    $queueHandle = $null
+    $queueWaitSeconds = 0.0
+    $vmWarmupSeconds = 0.0
     $ramScratch = $null
     $orderCfg = $null
     $results = New-Object System.Collections.Generic.List[object]
@@ -1216,9 +1491,20 @@ function Invoke-AgyTestSuiteMatrix {
     $workerScriptPath = ''
     $slotCacheDirs = New-Object System.Collections.Generic.List[string]
     $parallelWorkersUsed = 1
-    $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $overallSw = $null
 
     try {
+        $queueHandle = Enter-AgyTestRunQueue `
+            -ProjectName $ProjectName `
+            -MutexName $TestQueueMutexName `
+            -TimeoutSec $effQueueTimeoutSec `
+            -NoTestQueue:$NoTestQueue `
+            -CiOnly:$CiOnly
+        $queueWaitSeconds = [double]$queueHandle.WaitSeconds
+        if ($queueWaitSeconds -gt 0 -and (-not $QuietPass)) {
+            Write-Host ("[test-queue] Acquired after {0:N1}s" -f $queueWaitSeconds) -ForegroundColor Cyan
+        }
+
         $orderCfg = Resolve-TestOrderConfig `
             -Order $Order `
             -OrderExplicit:$OrderExplicit `
@@ -1226,69 +1512,16 @@ function Invoke-AgyTestSuiteMatrix {
             -SeedExplicit:$SeedExplicit `
             -Quiet:$QuietPass
 
-        if ((-not $SkipRamScratch) -and (Get-Command 'Enter-TestRamScratch' -ErrorAction SilentlyContinue)) {
-            $ramScratch = Enter-TestRamScratch `
-                -ProjectName $ProjectName `
-                -NoRamTemp:($NoRamTemp -or $CiOnly) `
-                -Quiet:$QuietPass
+        $resolvedDrivePool = if ($null -ne $ResolveDrivePool) {
+            & $ResolveDrivePool $selectedSuites
         }
-
-        $needsSidecar = $false
-        $needsBrowser = $false
-        $needsNode = $false
-        foreach ($s in $selectedSuites) {
-            if ([bool](Get-OrderCasePropertyValue $s 'UseSidecarLoader' $false) -or [bool](Get-OrderCasePropertyValue $s 'ExposeHostLoaderEnv' $false)) {
-                $needsSidecar = $true
-            }
-            if ([bool](Get-OrderCasePropertyValue $s 'RequiresBrowser' $false)) {
-                $needsBrowser = $true
-            }
-            $sKind = [string](Get-OrderCasePropertyValue $s 'Kind' '')
-            $sExplicitFile = [string](Get-OrderCasePropertyValue $s 'FilePath' '')
-            $sPath = [string](Get-OrderCasePropertyValue $s 'Path' '')
-            $sExt = if (-not [string]::IsNullOrWhiteSpace($sPath)) { [System.IO.Path]::GetExtension($sPath).ToLowerInvariant() } else { '' }
-            $isMjs = ($sKind -eq 'mjs') -or ([string]::IsNullOrWhiteSpace($sKind) -and [string]::IsNullOrWhiteSpace($sExplicitFile) -and $sExt -in @('.mjs', '.js'))
-            if ($isMjs -or [bool](Get-OrderCasePropertyValue $s 'UsesNode' $false)) {
-                $needsNode = $true
-            }
+        else {
+            $DrivePool
         }
-
-        if ((-not $CiOnly) -and $needsSidecar -and [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
-            $sidecarUri = Resolve-SidecarSdkLoaderUri -Optional
-            if (-not [string]::IsNullOrWhiteSpace($sidecarUri)) {
-                $env:SIDECAR_SDK_LOADER = ([System.Uri]$sidecarUri).LocalPath
-            }
-        }
-        if ($needsBrowser -and [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_TEST_BROWSER)) {
-            $browserCmd = Resolve-ChromiumCommand -Optional
-            if (-not [string]::IsNullOrWhiteSpace($browserCmd)) {
-                $env:ANTIGRAVITY_TEST_BROWSER = $browserCmd
-            }
-        }
-        if ($needsNode -and [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH)) {
-            $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
-            if (-not [string]::IsNullOrWhiteSpace($nodeCmd)) {
-                $env:AGY_NODE_PATH = $nodeCmd
-            }
-        }
-
-        $context = @{
-            RepoRoot   = $RepoRoot
-            CiOnly     = [bool]$CiOnly
-            QuietPass  = [bool]$QuietPass
-            OrderCfg   = $orderCfg
-            RamScratch = $ramScratch
-            Selected   = $selectedSuites
-        }
-
-        if ($null -ne $OnBeforeRun) {
-            & $OnBeforeRun $context
-        }
-
         $freeDrives = New-Object System.Collections.Generic.List[string]
-        foreach ($d in @($DrivePool)) {
-            if (-not [string]::IsNullOrWhiteSpace($d)) {
-                $freeDrives.Add($d.Trim().ToUpperInvariant())
+        foreach ($d in @($resolvedDrivePool)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$d)) {
+                $freeDrives.Add(([string]$d).Trim().ToUpperInvariant())
             }
         }
 
@@ -1301,9 +1534,52 @@ function Invoke-AgyTestSuiteMatrix {
             throw "Insufficient drive pool letters ($($freeDrives.Count) available) for maximum required DriveQuota ($maxDriveQuota)."
         }
 
-        $runId = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-        $tempRoot = [System.IO.Path]::GetTempPath()
+        $effMaxWorkers = Resolve-AgyTestMaxWorkers -MaxWorkers $MaxWorkers
+        if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
+        if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
+            $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))
+        }
+
+        $parallelCount = (@($selectedSuites | Where-Object { -not [bool](Get-OrderCasePropertyValue $_ 'SerialOnly' $false) })).Count
+        $browserSuiteCount = (@($selectedSuites | Where-Object { [bool](Get-OrderCasePropertyValue $_ 'RequiresBrowser' $false) })).Count
         $useParallel = (-not $Sequential) -and ($selectedSuites.Count -gt 1)
+        $wCount = if ($useParallel) { [math]::Max(1, [math]::Min($effMaxWorkers, $parallelCount)) } else { 1 }
+        $bIdeal = if ($useParallel) { [math]::Min($effMaxBrowserWorkers, $browserSuiteCount) } else { [math]::Min(1, $browserSuiteCount) }
+        $bMin = if ($browserSuiteCount -gt 0) { 1 } else { 0 }
+
+        $estimatedRamDiskMB = 64 + (32 * $wCount) + (32 * $bIdeal)
+        $additionalRamTargetMB = (320 * $wCount) + (448 * $bIdeal)
+        $additionalRamMinMB = 320 + (448 * $bMin)
+
+        if ((-not $SkipRamScratch) -and (Get-Command 'Enter-TestRamScratch' -ErrorAction SilentlyContinue)) {
+            $enterScratchCmd = Get-Command 'Enter-TestRamScratch' -ErrorAction SilentlyContinue
+            $scratchParams = @{
+                ProjectName = $ProjectName
+                NoRamTemp   = ($NoRamTemp -or $CiOnly)
+                Quiet       = $QuietPass
+            }
+            if ($null -ne $enterScratchCmd -and $enterScratchCmd.Parameters.ContainsKey('EstimatedRamDiskMB')) {
+                $scratchParams['EstimatedRamDiskMB'] = $estimatedRamDiskMB
+                $scratchParams['AdditionalRamTargetMB'] = $additionalRamTargetMB
+                $scratchParams['AdditionalRamMinMB'] = $additionalRamMinMB
+                $scratchParams['SkipMemWarmup'] = $effSkipMemWarmup
+            }
+            $ramScratch = Enter-TestRamScratch @scratchParams
+            if ($null -ne $ramScratch -and $ramScratch.PSObject.Properties['VmWarmupSeconds'] -and $null -ne $ramScratch.VmWarmupSeconds) {
+                $vmWarmupSeconds = [double]$ramScratch.VmWarmupSeconds
+            }
+            if ($null -ne $ramScratch -and
+                $ramScratch.PSObject.Properties['FallbackReason'] -and
+                $ramScratch.FallbackReason -eq 'low-vm-commit' -and
+                $ramScratch.PSObject.Properties['VmWarmup'] -and
+                $null -ne $ramScratch.VmWarmup -and
+                $ramScratch.VmWarmup.PSObject.Properties['FinalFreeCommitMB'] -and
+                $null -ne $ramScratch.VmWarmup.FinalFreeCommitMB -and
+                [int64]$ramScratch.VmWarmup.FinalFreeCommitMB -lt 768) {
+                $useParallel = $false
+                Write-Warning ("[TEST-RAM] Degrading test runner to sequential mode due to low VM free commit ({0} MiB < 768 MiB)." -f $ramScratch.VmWarmup.FinalFreeCommitMB)
+            }
+        }
 
         $parallelQueue = New-Object System.Collections.Generic.List[object]
         $serialQueue = New-Object System.Collections.Generic.List[object]
@@ -1348,17 +1624,74 @@ function Invoke-AgyTestSuiteMatrix {
             }
         }
 
-        $effMaxWorkers = Resolve-AgyTestMaxWorkers -MaxWorkers $MaxWorkers
-        if ($effMaxWorkers -lt 1) { $effMaxWorkers = 1 }
-        if ($MaxWorkers -le 0 -and $maxDriveQuota -gt 0 -and $freeDrives.Count -gt 0) {
-            $effMaxWorkers = [Math]::Min($effMaxWorkers, [Math]::Max(1, $freeDrives.Count))
-        }
         $parallelWorkersUsed = if ($useParallel -and $parallelQueue.Count -gt 1) {
             [Math]::Max(1, [Math]::Min($effMaxWorkers, $parallelQueue.Count))
         }
         else {
             1
         }
+
+        if ($vmWarmupSeconds -gt 0 -and (-not $QuietPass)) {
+            Write-Host ("[mem-warmup] VM memory warm-up completed in {0:N2}s" -f $vmWarmupSeconds) -ForegroundColor Cyan
+        }
+        $overallSw = [System.Diagnostics.Stopwatch]::StartNew()
+
+        $needsSidecar = $false
+        $needsBrowser = $false
+        $needsNode = $false
+        foreach ($s in $selectedSuites) {
+            if ([bool](Get-OrderCasePropertyValue $s 'UseSidecarLoader' $false) -or [bool](Get-OrderCasePropertyValue $s 'ExposeHostLoaderEnv' $false)) {
+                $needsSidecar = $true
+            }
+            if ([bool](Get-OrderCasePropertyValue $s 'RequiresBrowser' $false)) {
+                $needsBrowser = $true
+            }
+            $sKind = [string](Get-OrderCasePropertyValue $s 'Kind' '')
+            $sExplicitFile = [string](Get-OrderCasePropertyValue $s 'FilePath' '')
+            $sPath = [string](Get-OrderCasePropertyValue $s 'Path' '')
+            $sExt = if (-not [string]::IsNullOrWhiteSpace($sPath)) { [System.IO.Path]::GetExtension($sPath).ToLowerInvariant() } else { '' }
+            $isMjs = ($sKind -eq 'mjs') -or ([string]::IsNullOrWhiteSpace($sKind) -and [string]::IsNullOrWhiteSpace($sExplicitFile) -and $sExt -in @('.mjs', '.js'))
+            if ($isMjs -or [bool](Get-OrderCasePropertyValue $s 'UsesNode' $false)) {
+                $needsNode = $true
+            }
+        }
+
+        if ((-not $CiOnly) -and $needsSidecar -and [string]::IsNullOrWhiteSpace($env:SIDECAR_SDK_LOADER)) {
+            $sidecarUri = Resolve-SidecarSdkLoaderUri -Optional
+            if (-not [string]::IsNullOrWhiteSpace($sidecarUri)) {
+                $env:SIDECAR_SDK_LOADER = ([System.Uri]$sidecarUri).LocalPath
+            }
+        }
+        if ($needsBrowser -and [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_TEST_BROWSER)) {
+            $browserCmd = Resolve-ChromiumCommand -Optional
+            if (-not [string]::IsNullOrWhiteSpace($browserCmd)) {
+                $env:ANTIGRAVITY_TEST_BROWSER = $browserCmd
+            }
+        }
+        if ($needsNode -and [string]::IsNullOrWhiteSpace($env:AGY_NODE_PATH)) {
+            $nodeCmd = Resolve-AgyNodeCommand -AllowSystemNodeFallback -Optional
+            if (-not [string]::IsNullOrWhiteSpace($nodeCmd)) {
+                $env:AGY_NODE_PATH = $nodeCmd
+            }
+        }
+
+        $context = @{
+            RepoRoot         = $RepoRoot
+            CiOnly           = [bool]$CiOnly
+            QuietPass        = [bool]$QuietPass
+            OrderCfg         = $orderCfg
+            RamScratch       = $ramScratch
+            Selected         = $selectedSuites
+            QueueWaitSeconds = $queueWaitSeconds
+            VmWarmupSeconds  = $vmWarmupSeconds
+        }
+
+        if ($null -ne $OnBeforeRun) {
+            & $OnBeforeRun $context
+        }
+
+        $runId = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $tempRoot = [System.IO.Path]::GetTempPath()
 
         $warmModCacheSrc = $null
         if (-not [string]::IsNullOrWhiteSpace($savedModCache) -and [System.IO.File]::Exists($savedModCache)) {
@@ -1448,21 +1781,60 @@ function Invoke-AgyTestSuiteMatrix {
 
         if ($parallelQueue.Count -gt 0) {
             if (-not $QuietPass) {
-                Write-Host ("Parallel mode: MaxWorkers={0}, Suites={1}" -f $effMaxWorkers, $parallelQueue.Count) -ForegroundColor Cyan
+                Write-Host ("Parallel mode: MaxWorkers={0}, MaxBrowserWorkers={1}, Suites={2}" -f $effMaxWorkers, $effMaxBrowserWorkers, $parallelQueue.Count) -ForegroundColor Cyan
             }
             $stopScheduling = $false
+            $activeBrowserWorkers = 0
+            $isDynamicMemory = if (Get-Command 'Get-VmDynamicMemoryEnabled' -ErrorAction SilentlyContinue) {
+                [bool](Get-VmDynamicMemoryEnabled)
+            }
+            else {
+                $false
+            }
+            $hasSnapCmd = $null -ne (Get-Command 'Get-VmMemorySnapshot' -ErrorAction SilentlyContinue)
+            $hasWarmupCmd = $null -ne (Get-Command 'Invoke-VmMemoryWarmup' -ErrorAction SilentlyContinue)
+
             while ($runningWorkers.Count -gt 0 -or ((-not $stopScheduling) -and $parallelQueue.Count -gt 0)) {
                 while ((-not $stopScheduling) -and $availableSlots.Count -gt 0 -and $parallelQueue.Count -gt 0) {
-                    $pickedIndex = -1
-                    for ($i = 0; $i -lt $parallelQueue.Count; $i++) {
-                        $dq = [int](Get-OrderCasePropertyValue $parallelQueue[$i] 'DriveQuota' 0)
-                        if ($dq -le $freeDrives.Count) {
-                            $pickedIndex = $i
-                            break
+                    if ($runningWorkers.Count -eq 0 -and $isDynamicMemory -and $hasSnapCmd -and $hasWarmupCmd) {
+                        $idleSnap = Get-VmMemorySnapshot
+                        if ($null -ne $idleSnap -and [int64]$idleSnap.FreeCommitMB -lt 512) {
+                            $null = Invoke-VmMemoryWarmup -TargetMB 1024 -Quiet:$QuietPass
                         }
                     }
+
+                    $liveSnap = $null
+                    if ($isDynamicMemory -and $runningWorkers.Count -gt 0 -and $hasSnapCmd) {
+                        $liveSnap = Get-VmMemorySnapshot
+                    }
+
+                    $pickedIndex = -1
+                    $sawDriveQuotaFit = $false
+                    for ($i = 0; $i -lt $parallelQueue.Count; $i++) {
+                        $cand = $parallelQueue[$i]
+                        $dq = [int](Get-OrderCasePropertyValue $cand 'DriveQuota' 0)
+                        if ($dq -gt $freeDrives.Count) {
+                            continue
+                        }
+                        $sawDriveQuotaFit = $true
+
+                        $candBrowser = [bool](Get-OrderCasePropertyValue $cand 'RequiresBrowser' $false)
+                        if ($candBrowser -and ($activeBrowserWorkers -ge $effMaxBrowserWorkers)) {
+                            continue
+                        }
+
+                        if ($isDynamicMemory -and $runningWorkers.Count -gt 0 -and $null -ne $liveSnap) {
+                            $reqCommitMB = if ($candBrowser) { 768 } else { 512 }
+                            if ([int64]$liveSnap.FreeCommitMB -lt $reqCommitMB) {
+                                continue
+                            }
+                        }
+
+                        $pickedIndex = $i
+                        break
+                    }
                     if ($pickedIndex -lt 0) {
-                        if ($runningWorkers.Count -eq 0) {
+                        if ($runningWorkers.Count -eq 0 -and (-not $sawDriveQuotaFit)) {
                             $needQuota = [int](Get-OrderCasePropertyValue $parallelQueue[0] 'DriveQuota' 0)
                             throw "Insufficient drives ($($freeDrives.Count) available) for suite '$(Get-OrderCasePropertyValue $parallelQueue[0] 'Name' '')' (DriveQuota $needQuota)."
                         }
@@ -1479,6 +1851,7 @@ function Invoke-AgyTestSuiteMatrix {
                         continue
                     }
 
+                    $suiteRequiresBrowser = [bool](Get-OrderCasePropertyValue $suite 'RequiresBrowser' $false)
                     $slotId = $availableSlots[0]
                     $availableSlots.RemoveAt(0)
 
@@ -1511,6 +1884,10 @@ function Invoke-AgyTestSuiteMatrix {
                         ([bool](Get-OrderCasePropertyValue $spec 'IsPs1File' $false)) -and
                         (-not [bool](Get-OrderCasePropertyValue $suite 'IsolatedProcess' $false))
 
+                    if ($suiteRequiresBrowser) {
+                        $activeBrowserWorkers++
+                    }
+
                     if ($isPersistentPs1) {
                         if ([string]::IsNullOrWhiteSpace($workerScriptPath)) {
                             $hostDllPath = Get-AgyWorkerPSHostAssemblyPath -CacheDir $tempRoot
@@ -1533,6 +1910,7 @@ function Invoke-AgyTestSuiteMatrix {
                                 $persistentWorkers[$slotId] = $worker
                             }
                             catch {
+                                if ($suiteRequiresBrowser -and $activeBrowserWorkers -gt 0) { $activeBrowserWorkers-- }
                                 foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
                                 $availableSlots.Add($slotId)
                                 throw
@@ -1557,6 +1935,7 @@ function Invoke-AgyTestSuiteMatrix {
                             $worker.Process.StandardInput.BaseStream.Flush()
                         }
                         catch {
+                            if ($suiteRequiresBrowser -and $activeBrowserWorkers -gt 0) { $activeBrowserWorkers-- }
                             Stop-ProcessTreeForce -Process $worker.Process
                             try { $worker.Process.Dispose() } catch {}
                             $persistentWorkers.Remove($slotId)
@@ -1571,14 +1950,15 @@ function Invoke-AgyTestSuiteMatrix {
                         }
 
                         $runningWorkers.Add([pscustomobject]@{
-                            IsPersistent = $true
-                            Suite        = $suite
-                            Worker       = $worker
-                            JobId        = $jobId
-                            SlotId       = $slotId
-                            LeasedDrives = $leasedDrives
-                            TimeoutMs    = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
-                            Stopwatch    = $jobSw
+                            IsPersistent    = $true
+                            Suite           = $suite
+                            RequiresBrowser = $suiteRequiresBrowser
+                            Worker          = $worker
+                            JobId           = $jobId
+                            SlotId          = $slotId
+                            LeasedDrives    = $leasedDrives
+                            TimeoutMs       = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
+                            Stopwatch       = $jobSw
                         })
                     }
                     else {
@@ -1597,6 +1977,7 @@ function Invoke-AgyTestSuiteMatrix {
                             if (-not $started) { throw "Failed starting worker process for '$(Get-OrderCasePropertyValue $suite 'Name' '')'." }
                         }
                         catch {
+                            if ($suiteRequiresBrowser -and $activeBrowserWorkers -gt 0) { $activeBrowserWorkers-- }
                             try { $proc.Dispose() } catch {}
                             foreach ($ld in $leasedDrives) { $freeDrives.Add($ld) }
                             $availableSlots.Add($slotId)
@@ -1604,15 +1985,16 @@ function Invoke-AgyTestSuiteMatrix {
                         }
 
                         $runningWorkers.Add([pscustomobject]@{
-                            IsPersistent = $false
-                            Suite        = $suite
-                            Process      = $proc
-                            OutTask      = $proc.StandardOutput.ReadToEndAsync()
-                            ErrTask      = $proc.StandardError.ReadToEndAsync()
-                            SlotId       = $slotId
-                            LeasedDrives = $leasedDrives
-                            TimeoutMs    = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
-                            Stopwatch    = [System.Diagnostics.Stopwatch]::StartNew()
+                            IsPersistent    = $false
+                            Suite           = $suite
+                            RequiresBrowser = $suiteRequiresBrowser
+                            Process         = $proc
+                            OutTask         = $proc.StandardOutput.ReadToEndAsync()
+                            ErrTask         = $proc.StandardError.ReadToEndAsync()
+                            SlotId          = $slotId
+                            LeasedDrives    = $leasedDrives
+                            TimeoutMs       = [int](Get-OrderCasePropertyValue $spec 'TimeoutMs' 240000)
+                            Stopwatch       = [System.Diagnostics.Stopwatch]::StartNew()
                         })
                     }
                 }
@@ -1664,6 +2046,7 @@ function Invoke-AgyTestSuiteMatrix {
                                     }
                                 }
                                 $runningWorkers.RemoveAt($i)
+                                if ($w.RequiresBrowser -and $activeBrowserWorkers -gt 0) { $activeBrowserWorkers-- }
                                 foreach ($ld in $w.LeasedDrives) { $freeDrives.Add($ld) }
                                 $availableSlots.Add($w.SlotId)
                                 $availableSlots.Sort()
@@ -1691,6 +2074,7 @@ function Invoke-AgyTestSuiteMatrix {
                             }
                             try { $w.Process.Dispose() } catch {}
                             $runningWorkers.RemoveAt($i)
+                            if ($w.RequiresBrowser -and $activeBrowserWorkers -gt 0) { $activeBrowserWorkers-- }
                             foreach ($ld in $w.LeasedDrives) { $freeDrives.Add($ld) }
                             $availableSlots.Add($w.SlotId)
                             $availableSlots.Sort()
@@ -1768,7 +2152,9 @@ function Invoke-AgyTestSuiteMatrix {
         }
     }
     finally {
-        $overallSw.Stop()
+        if ($null -ne $overallSw) {
+            $overallSw.Stop()
+        }
         foreach ($w in $runningWorkers) {
             if ($w.IsPersistent) {
                 Stop-ProcessTreeForce -Process $w.Worker.Process
@@ -1808,15 +2194,18 @@ function Invoke-AgyTestSuiteMatrix {
         [System.Environment]::SetEnvironmentVariable('ANTIGRAVITY_TEST_BROWSER', $savedBrowser, 'Process')
         [System.Environment]::SetEnvironmentVariable('AGY_NODE_PATH', $savedNodePath, 'Process')
         [System.Environment]::SetEnvironmentVariable('SIDECAR_SDK_LOADER', $savedSidecarLoader, 'Process')
+        [System.Environment]::SetEnvironmentVariable('AGY_TEST_QUEUE_HELD', $savedQueueHeld, 'Process')
+        Exit-AgyTestRunQueue -Handle $queueHandle
     }
 
     $effOrderMode = if ($null -ne $orderCfg) { $orderCfg.Mode } else { $Order.ToLowerInvariant() }
     $effOrderSeed = if ($null -ne $orderCfg) { $orderCfg.Seed } else { $OrderSeed }
+    $totalElapsedSeconds = if ($null -ne $overallSw) { $overallSw.Elapsed.TotalSeconds } else { 0.0 }
     $summary = Write-PerfBudgetSummary `
         -Results @($results.ToArray()) `
         -TotalBudgetSeconds $TotalBudgetSeconds `
         -SuiteBudgetSeconds $SuiteBudgetSeconds `
-        -TotalElapsedSeconds $overallSw.Elapsed.TotalSeconds `
+        -TotalElapsedSeconds $totalElapsedSeconds `
         -ParallelWorkers $parallelWorkersUsed `
         -MinParallelUtilization $MinParallelUtilization `
         -JsonReport $JsonReport `
@@ -1825,7 +2214,9 @@ function Invoke-AgyTestSuiteMatrix {
         -QuietPass:$QuietPass
 
     return [pscustomobject]@{
-        Summary = $summary
-        Results = @($results.ToArray())
+        Summary          = $summary
+        Results          = @($results.ToArray())
+        QueueWaitSeconds = [math]::Round($queueWaitSeconds, 3)
+        VmWarmupSeconds  = [math]::Round($vmWarmupSeconds, 3)
     }
 }

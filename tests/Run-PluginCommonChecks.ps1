@@ -90,6 +90,20 @@ $suites = @(
         CiSafe = $true
     },
     [pscustomobject]@{
+        Name   = 'PsUnitQueue'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonQueue.ps1'
+        Weight = 38
+        CiSafe = $true
+    },
+    [pscustomobject]@{
+        Name   = 'PsUnitWarmup'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonWarmup.ps1'
+        Weight = 36
+        CiSafe = $true
+    },
+    [pscustomobject]@{
         Name   = 'PsUnitScratch'
         Kind   = 'ps1'
         Path   = Join-Path $PSScriptRoot 'Test-PluginCommonScratch.ps1'
