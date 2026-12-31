@@ -153,9 +153,9 @@ if (-not $eslintBin -and $InstallMissingTools) {
     try {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE = 0
-        & npm --prefix $eslintDir install --no-save --no-package-lock eslint@9 | Out-Null
+        & npm --prefix $eslintDir install --no-save --no-package-lock eslint@10 | Out-Null
         if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            throw "Failed installing eslint@9 (exit $LASTEXITCODE)"
+            throw "Failed installing eslint@10 (exit $LASTEXITCODE)"
         }
     }
     finally {
