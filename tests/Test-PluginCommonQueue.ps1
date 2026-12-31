@@ -218,8 +218,15 @@ public static class QueueHolderProgram {
                 }
             }
             Set-Item -Path 'Function:\Exit-TestRamScratch' -Value {
-                param([object]$Handle = $null, [switch]$Quiet)
-                $null = $Handle, $Quiet
+                param(
+                    [object]$Handle = $null,
+                    [switch]$Quiet,
+                    [switch]$Failed,
+                    [Nullable[int]]$ExitCode = $null,
+                    [switch]$AlwaysClean,
+                    [int]$RetainSeconds = 600
+                )
+                $null = $Handle, $Quiet, $Failed, $ExitCode, $AlwaysClean, $RetainSeconds
             }
 
             $out = Invoke-AgyTestSuiteMatrix `

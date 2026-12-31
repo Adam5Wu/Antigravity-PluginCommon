@@ -521,6 +521,13 @@ class BrowserPage {
     });
   }
 
+  async addInitScript(source) {
+    if (typeof source !== 'string') {
+      throw new TypeError('addInitScript requires a source string.');
+    }
+    await this.#send('Page.addScriptToEvaluateOnNewDocument', { source });
+  }
+
   async setViewport(width, height, { deviceScaleFactor = 1 } = {}) {
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
       throw new RangeError(`setViewport requires positive finite width and height, got (${width}, ${height}).`);

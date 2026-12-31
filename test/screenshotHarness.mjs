@@ -107,6 +107,7 @@ export async function capturePanelThemes({
   checkOnly = false,
   artifactName = 'screenshot-panel',
   themes = null,
+  beforeGoto = null,
   setupPage = null,
   beforeThemeCapture = null,
   assertDom = null,
@@ -154,6 +155,9 @@ export async function capturePanelThemes({
 
   return browser.withPage(artifactName, async (page) => {
     await page.setViewport(width, minHeight, { deviceScaleFactor });
+    if (typeof beforeGoto === 'function') {
+      await beforeGoto(page);
+    }
     await page.goto(targetUrl);
     if (typeof setupPage === 'function') {
       await setupPage(page);

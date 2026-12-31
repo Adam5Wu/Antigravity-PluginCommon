@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Shared CRB RAMDisk test-scratch, process-verified lock, and TOCTOU-safe orphan GC core.
+    Shared CRB RAMDisk test-scratch, process-verified and pin lock management.
 #>
 
 Set-StrictMode -Version Latest
@@ -537,15 +537,48 @@ function Send-AgyTestIpcNotify {
         -TimeoutMs $TimeoutMs)
 }
 
+function Test-AgyTestSafeRunDirSegment {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$RunDir
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RunDir)) {
+        return $false
+    }
+    if ($RunDir.Trim() -ne $RunDir) {
+        return $false
+    }
+    if ($RunDir.Contains('\') -or $RunDir.Contains('/') -or $RunDir.Contains(':') -or $RunDir.Contains('..')) {
+        return $false
+    }
+    if ($RunDir -match '^\.+$') {
+        return $false
+    }
+    if ($RunDir -match '[\x00-\x1F<>:"|?*]' -or $RunDir.EndsWith('.')) {
+        return $false
+    }
+    $baseName = ($RunDir.Split('.', 2))[0]
+    if ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+        return $false
+    }
+    return $true
+}
+
 function Get-AgyTestLocksSnapshot {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][string]$LocksDir
+        [Parameter(Mandatory = $true)][string]$LocksDir,
+        [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$UserTestsDir = ''
     )
 
     $liveLocks = New-Object System.Collections.Generic.List[object]
     $deadLockFiles = New-Object System.Collections.Generic.List[string]
     $hasUnresolvedTestLocks = $false
+
+    $trimmedUserTestsDir = if ([string]::IsNullOrWhiteSpace($UserTestsDir)) { '' } else { $UserTestsDir.Trim().TrimEnd('\', '/') }
+    $targetUserKey = if (-not [string]::IsNullOrWhiteSpace($trimmedUserTestsDir)) { [System.IO.Path]::GetFileName($trimmedUserTestsDir) } else { '' }
+    $hasUserTestsDir = (-not [string]::IsNullOrWhiteSpace($trimmedUserTestsDir)) -and (-not [string]::IsNullOrWhiteSpace($targetUserKey))
 
     if (-not (Test-AgyTestDirectoryNonReparse -Path $LocksDir -RequireExists)) {
         return [pscustomobject]@{
@@ -571,6 +604,132 @@ function Get-AgyTestLocksSnapshot {
 
     foreach ($file in $files) {
         if ($file.Name -match '\.tmp\.') {
+            continue
+        }
+        if (($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            continue
+        }
+
+        if ($file.Name.StartsWith('pin-', [System.StringComparison]::OrdinalIgnoreCase)) {
+            if (-not ($file.Name -cmatch '^pin-([a-z0-9._-]+)-([0-9a-f]{8})\.json$')) {
+                $hasUnresolvedTestLocks = $true
+                continue
+            }
+            $fnUserKey = $Matches[1]
+            $fnHash8 = $Matches[2]
+
+            $pinUserKey = $null
+            $pinRunDir = $null
+            $pinProject = $null
+            $pinPinnedAt = $null
+            $pinValid = $false
+
+            try {
+                $rawPin = [System.IO.File]::ReadAllText($file.FullName, $utf8NoBom)
+                if (-not [string]::IsNullOrWhiteSpace($rawPin)) {
+                    $pinObj = $rawPin | ConvertFrom-Json
+                    if ($null -ne $pinObj) {
+                        $kindVal = Get-AgyTestJsonPropertyValue $pinObj 'kind' $null
+                        $ukVal = Get-AgyTestJsonPropertyValue $pinObj 'userKey' $null
+                        $rdVal = Get-AgyTestJsonPropertyValue $pinObj 'runDir' $null
+                        if (($kindVal -is [string]) -and ($kindVal -ceq 'pin') -and
+                            ($ukVal -is [string]) -and (-not [string]::IsNullOrWhiteSpace($ukVal)) -and
+                            ($rdVal -is [string]) -and (-not [string]::IsNullOrWhiteSpace($rdVal))) {
+                            $pinUserKey = $ukVal
+                            $pinRunDir = $rdVal
+                            if (($pinUserKey -ceq $fnUserKey) -and (Test-AgyTestSafeRunDirSegment -RunDir $pinRunDir)) {
+                                $sha = [System.Security.Cryptography.SHA256]::Create()
+                                try {
+                                    $hashBytes = $sha.ComputeHash($utf8NoBom.GetBytes($pinRunDir.ToLowerInvariant()))
+                                    $computedHash8 = ([BitConverter]::ToString($hashBytes)).Replace('-', '').Substring(0, 8).ToLowerInvariant()
+                                }
+                                finally {
+                                    $sha.Dispose()
+                                }
+                                if ($computedHash8 -ceq $fnHash8) {
+                                    $projVal = Get-AgyTestJsonPropertyValue $pinObj 'project' $null
+                                    if ($projVal -is [string] -and (-not [string]::IsNullOrWhiteSpace($projVal))) {
+                                        $pinProject = $projVal
+                                    }
+                                    $paVal = Get-AgyTestJsonPropertyValue $pinObj 'pinnedAt' $null
+                                    if ($paVal -is [DateTime]) {
+                                        $pinPinnedAt = $paVal.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+                                    }
+                                    elseif ($paVal -is [string] -and (-not [string]::IsNullOrWhiteSpace($paVal))) {
+                                        $pinPinnedAt = $paVal
+                                    }
+                                    $pinValid = $true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch {
+                $pinValid = $false
+            }
+
+            if (-not $pinValid) {
+                $hasUnresolvedTestLocks = $true
+                continue
+            }
+
+            $isPinAlive = $true
+            if ($hasUserTestsDir -and ($pinUserKey -ieq $targetUserKey)) {
+                try {
+                    $userDirAttrs = [System.IO.File]::GetAttributes($trimmedUserTestsDir)
+                    if ((($userDirAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                        (($userDirAttrs -band [System.IO.FileAttributes]::Directory) -eq 0)) {
+                        $isPinAlive = $true
+                    }
+                    else {
+                        $targetPath = Join-Path $trimmedUserTestsDir $pinRunDir
+                        try {
+                            $null = [System.IO.File]::GetAttributes($targetPath)
+                            $isPinAlive = $true
+                        }
+                        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+                            $isPinAlive = $false
+                        }
+                        catch [System.UnauthorizedAccessException] {
+                            $isPinAlive = $true
+                        }
+                        catch {
+                            $isPinAlive = $true
+                        }
+                    }
+                }
+                catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+                    $isPinAlive = $false
+                }
+                catch [System.UnauthorizedAccessException] {
+                    $isPinAlive = $true
+                }
+                catch {
+                    $isPinAlive = $true
+                }
+            }
+
+            if ($isPinAlive) {
+                $liveLocks.Add([pscustomobject]@{
+                    LockPath         = $file.FullName
+                    FileName         = $file.Name
+                    Pid              = $null
+                    StartFileTimeUtc = $null
+                    Kind             = 'pin'
+                    Nonce            = $null
+                    Project          = $pinProject
+                    UserKey          = $pinUserKey
+                    RunDir           = $pinRunDir
+                    StartedAt        = $null
+                    Pinned           = $true
+                    PinnedAt         = $pinPinnedAt
+                    Unverified       = $false
+                })
+            }
+            else {
+                $deadLockFiles.Add($file.FullName)
+            }
             continue
         }
 
@@ -679,6 +838,8 @@ function Get-AgyTestLocksSnapshot {
                 UserKey          = $lockUserKey
                 RunDir           = $lockRunDir
                 StartedAt        = $lockStartedAt
+                Pinned           = $false
+                PinnedAt         = $null
                 Unverified       = $isUnverified
             })
         }
@@ -691,98 +852,6 @@ function Get-AgyTestLocksSnapshot {
         LiveLocks              = $liveLocks.ToArray()
         DeadLockFiles          = $deadLockFiles.ToArray()
         HasUnresolvedTestLocks = $hasUnresolvedTestLocks
-    }
-}
-
-function Invoke-AgyTestOrphanGc {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$RamDiskRoot = '',
-        [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$UserTestsDir = '',
-        [Parameter(Mandatory = $false)][AllowEmptyString()][AllowNull()][string]$LocksDir = ''
-    )
-
-    $effUserTestsDir = $UserTestsDir
-    $effLocksDir = $LocksDir
-    if (-not [string]::IsNullOrWhiteSpace($RamDiskRoot)) {
-        if ([string]::IsNullOrWhiteSpace($effUserTestsDir)) {
-            $effUserTestsDir = Get-AgyTestUserTestsDir -RamDiskRoot $RamDiskRoot
-        }
-        if ([string]::IsNullOrWhiteSpace($effLocksDir)) {
-            $effLocksDir = Get-AgyTestLocksDir -RamDiskRoot $RamDiskRoot
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($effUserTestsDir) -or [string]::IsNullOrWhiteSpace($effLocksDir) -or
-        (-not (Test-AgyTestDirectoryNonReparse -Path $effUserTestsDir -RequireExists)) -or
-        (-not (Test-AgyTestDirectoryNonReparse -Path $effLocksDir -RequireExists))) {
-        return [pscustomobject]@{
-            PrunedLocks            = 0
-            PrunedDirs             = 0
-            HasUnresolvedTestLocks = $false
-        }
-    }
-
-    # Step A: Enumerate candidate run directories FIRST
-    $candidates = New-Object System.Collections.Generic.List[object]
-    $userDirInfo = New-Object System.IO.DirectoryInfo($effUserTestsDir)
-    foreach ($sub in $userDirInfo.GetDirectories()) {
-        $candidates.Add([pscustomobject]@{
-            Name             = $sub.Name
-            FullName         = $sub.FullName
-            LastWriteTimeUtc = $sub.LastWriteTimeUtc
-            IsReparse        = (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-        })
-    }
-
-    # Step B: Read all lock files in tests\.locks\* and verify liveness
-    $snap = Get-AgyTestLocksSnapshot -LocksDir $effLocksDir
-    $liveRunDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($lk in @($snap.LiveLocks)) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$lk.RunDir)) {
-            [void]$liveRunDirs.Add([string]$lk.RunDir)
-        }
-    }
-
-    # Step C: Prune confirmed-dead lock files owned by current user
-    $prunedLocks = 0
-    foreach ($deadFile in @($snap.DeadLockFiles)) {
-        try {
-            if ([System.IO.File]::Exists($deadFile)) {
-                [System.IO.File]::Delete($deadFile)
-                $prunedLocks++
-            }
-        }
-        catch [System.UnauthorizedAccessException] {}
-        catch {}
-    }
-
-    # Step D: Fail-closed if any unresolved test locks exist
-    if ($snap.HasUnresolvedTestLocks) {
-        return [pscustomobject]@{
-            PrunedLocks            = $prunedLocks
-            PrunedDirs             = 0
-            HasUnresolvedTestLocks = $true
-        }
-    }
-
-    $prunedDirs = 0
-    $cutoffUtc = [DateTime]::UtcNow.AddSeconds(-10)
-    foreach ($cand in $candidates) {
-        if ($cand.IsReparse) { continue }
-        if ($liveRunDirs.Contains($cand.Name)) { continue }
-        if ($cand.LastWriteTimeUtc -ge $cutoffUtc) { continue }
-        try {
-            Remove-DirectoryReparseSafe -Path $cand.FullName
-            $prunedDirs++
-        }
-        catch {}
-    }
-
-    return [pscustomobject]@{
-        PrunedLocks            = $prunedLocks
-        PrunedDirs             = $prunedDirs
-        HasUnresolvedTestLocks = $false
     }
 }
 
@@ -1168,7 +1237,11 @@ function Exit-TestRamScratch {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)][AllowNull()][object]$Handle = $null,
-        [Parameter(Mandatory = $false)][switch]$Quiet
+        [Parameter(Mandatory = $false)][switch]$Quiet,
+        [Parameter(Mandatory = $false)][switch]$Failed,
+        [Parameter(Mandatory = $false)][Nullable[int]]$ExitCode = $null,
+        [Parameter(Mandatory = $false)][switch]$AlwaysClean,
+        [Parameter(Mandatory = $false)][int]$RetainSeconds = 600
     )
 
     if ($null -eq $Handle) {
@@ -1195,41 +1268,108 @@ function Exit-TestRamScratch {
 
     $runDir = [string](Get-AgyTestJsonPropertyValue $Handle 'RunDir' '')
     $lockPath = [string](Get-AgyTestJsonPropertyValue $Handle 'LockPath' '')
-    $userTestsDir = [string](Get-AgyTestJsonPropertyValue $Handle 'UserTestsDir' '')
-    $locksDir = [string](Get-AgyTestJsonPropertyValue $Handle 'LocksDir' '')
     $crbDataDir = [string](Get-AgyTestJsonPropertyValue $Handle 'CrbDataDir' '')
     $project = [string](Get-AgyTestJsonPropertyValue $Handle 'Project' 'test')
+    $effAlwaysClean = [bool]$AlwaysClean -or ([System.Environment]::GetEnvironmentVariable('AGY_TEST_ALWAYS_CLEAN', 'Process') -eq '1')
 
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($runDir) -and (Test-Path -LiteralPath $runDir)) {
-            Remove-DirectoryReparseSafe -Path $runDir
-        }
-    }
-    catch {
-        if (-not $Quiet) {
-            Write-Host "[TEST-RAM] Non-fatal error deleting run dir '$runDir': $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
+    if ($Failed -and (-not $effAlwaysClean)) {
+        $effRetainSeconds = [Math]::Max(0, $RetainSeconds)
+        $finishedAtUtc = [DateTime]::UtcNow
+        $expiresAtUtc = $finishedAtUtc.AddSeconds($effRetainSeconds)
+        $runDirOk = (-not [string]::IsNullOrWhiteSpace($runDir)) -and (Test-AgyTestDirectoryNonReparse -Path $runDir -RequireExists)
 
-    try {
-        if (-not [string]::IsNullOrWhiteSpace($lockPath) -and [System.IO.File]::Exists($lockPath)) {
-            [System.IO.File]::Delete($lockPath)
-        }
-    }
-    catch {
-        if (-not $Quiet) {
-            Write-Host "[TEST-RAM] Non-fatal error removing lock '$lockPath': $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
+        if ($runDirOk) {
+            $metaPath = Join-Path $runDir '.crb-retained.json'
+            $metaReparse = $false
+            try {
+                $metaAttrs = [System.IO.File]::GetAttributes($metaPath)
+                if (($metaAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $metaReparse = $true
+                }
+            }
+            catch [System.IO.FileNotFoundException] {
+                $metaReparse = $false
+            }
+            catch [System.IO.DirectoryNotFoundException] {
+                $metaReparse = $false
+            }
+            catch {
+                $metaReparse = $true
+            }
 
-    try {
-        if ((-not [string]::IsNullOrWhiteSpace($userTestsDir)) -and (-not [string]::IsNullOrWhiteSpace($locksDir))) {
-            $null = Invoke-AgyTestOrphanGc -UserTestsDir $userTestsDir -LocksDir $locksDir
+            if ($metaReparse) {
+                if (-not $Quiet) {
+                    Write-Host "[TEST-RAM] Refusing to overwrite reparse point metadata '$metaPath'." -ForegroundColor Yellow
+                }
+            }
+            else {
+                try {
+                    $effExitCode = if ($null -ne $ExitCode) { [int]$ExitCode } else { 1 }
+                    $safeProj = Get-AgyTestSanitizedProjectName -ProjectName $project
+                    $metaPayload = ([ordered]@{
+                        schemaVersion = 1
+                        status        = 'failed'
+                        project       = $safeProj
+                        exitCode      = $effExitCode
+                        finishedAtUtc = $finishedAtUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+                        expiresAtUtc  = $expiresAtUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+                    }) | ConvertTo-Json -Depth 4 -Compress
+                    Write-FileAtomicUtf8 -Path $metaPath -Content ($metaPayload + "`n")
+                }
+                catch {
+                    if (-not $Quiet) {
+                        Write-Host "[TEST-RAM] Non-fatal error writing retention metadata '$metaPath': $($_.Exception.Message)" -ForegroundColor Yellow
+                    }
+                }
+            }
+
+            try {
+                [System.IO.Directory]::SetLastWriteTimeUtc($runDir, $finishedAtUtc)
+            }
+            catch {
+                if (-not $Quiet) {
+                    Write-Host "[TEST-RAM] Non-fatal error updating retained run timestamp '$runDir': $($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+        }
+
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($lockPath) -and [System.IO.File]::Exists($lockPath)) {
+                [System.IO.File]::Delete($lockPath)
+            }
+        }
+        catch {
+            if (-not $Quiet) {
+                Write-Host "[TEST-RAM] Non-fatal error removing lock '$lockPath': $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+
+        if ((-not $Quiet) -and $runDirOk) {
+            $ttlDesc = if ($effRetainSeconds -eq 600) { '10-minute TTL' } elseif (($effRetainSeconds % 60) -eq 0 -and $effRetainSeconds -gt 0) { "$([int]($effRetainSeconds / 60))-minute TTL" } else { "${effRetainSeconds}s TTL" }
+            Write-Host "[TEST-RAM] Retained failed test scratch '$runDir' ($ttlDesc; use Pin in Cached RAM Build panel to keep)." -ForegroundColor Yellow
         }
     }
-    catch {
-        if (-not $Quiet) {
-            Write-Host "[TEST-RAM] Non-fatal error during orphan GC: $($_.Exception.Message)" -ForegroundColor Yellow
+    else {
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($runDir) -and (Test-Path -LiteralPath $runDir)) {
+                Remove-DirectoryReparseSafe -Path $runDir
+            }
+        }
+        catch {
+            if (-not $Quiet) {
+                Write-Host "[TEST-RAM] Non-fatal error deleting run dir '$runDir': $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($lockPath) -and [System.IO.File]::Exists($lockPath)) {
+                [System.IO.File]::Delete($lockPath)
+            }
+        }
+        catch {
+            if (-not $Quiet) {
+                Write-Host "[TEST-RAM] Non-fatal error removing lock '$lockPath': $($_.Exception.Message)" -ForegroundColor Yellow
+            }
         }
     }
 

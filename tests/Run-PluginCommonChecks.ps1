@@ -32,6 +32,9 @@ param(
     [switch]$NoRamTemp,
 
     [Parameter(Mandatory = $false)]
+    [switch]$AlwaysClean,
+
+    [Parameter(Mandatory = $false)]
     [int]$MaxWorkers = 0
 )
 
@@ -83,6 +86,13 @@ $suites = @(
         CiSafe = $true
     },
     [pscustomobject]@{
+        Name   = 'PsUnitRunnerScratch'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonRunnerScratch.ps1'
+        Weight = 39
+        CiSafe = $true
+    },
+    [pscustomobject]@{
         Name   = 'PsUnitCore'
         Kind   = 'ps1'
         Path   = Join-Path $PSScriptRoot 'Test-PluginCommon.ps1'
@@ -108,6 +118,13 @@ $suites = @(
         Kind   = 'ps1'
         Path   = Join-Path $PSScriptRoot 'Test-PluginCommonScratch.ps1'
         Weight = 35
+        CiSafe = $true
+    },
+    [pscustomobject]@{
+        Name   = 'PsUnitSloc'
+        Kind   = 'ps1'
+        Path   = Join-Path $PSScriptRoot 'Test-PluginCommonSloc.ps1'
+        Weight = 34
         CiSafe = $true
     },
     [pscustomobject]@{
@@ -146,6 +163,7 @@ $runOut = Invoke-AgyTestSuiteMatrix `
     -OrderSeed $OrderSeed `
     -SeedExplicit:($PSBoundParameters.ContainsKey('OrderSeed')) `
     -NoRamTemp:$NoRamTemp `
+    -AlwaysClean:$AlwaysClean `
     -JsonReport $JsonReport `
     -QuietPass:$QuietPass `
     -CiOnly:$CiOnly `

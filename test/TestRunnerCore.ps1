@@ -1430,6 +1430,7 @@ function Invoke-AgyTestSuiteMatrix {
         [Parameter(Mandatory = $false)][string]$TestQueueMutexName = 'Local\Antigravity-TestRun-Queue',
         [Parameter(Mandatory = $false)][ValidateRange(1, 64)][int]$MaxBrowserWorkers = 2,
         [Parameter(Mandatory = $false)][switch]$SkipMemWarmup,
+        [Parameter(Mandatory = $false)][switch]$AlwaysClean,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$ResolveSuiteCommand = $null,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$OnBeforeRun = $null,
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$OnSuiteComplete = $null
@@ -1492,6 +1493,11 @@ function Invoke-AgyTestSuiteMatrix {
     $slotCacheDirs = New-Object System.Collections.Generic.List[string]
     $parallelWorkersUsed = 1
     $overallSw = $null
+    $runState = [pscustomobject]@{
+        Failed            = $false
+        FirstFailExitCode = $null
+    }
+    $tryCompleted = $false
 
     try {
         $queueHandle = Enter-AgyTestRunQueue `
@@ -1736,6 +1742,12 @@ function Invoke-AgyTestSuiteMatrix {
             }
             else {
                 Get-SuiteOutcomeStatus -ExitCode $ExitCode -OutputText $combinedOut
+            }
+            if ($status -eq 'FAIL') {
+                $runState.Failed = $true
+                if ($null -eq $runState.FirstFailExitCode) {
+                    $runState.FirstFailExitCode = if ($ExitCode -ne 0) { $ExitCode } else { 1 }
+                }
             }
 
             $details = if (-not [string]::IsNullOrWhiteSpace($ExplicitSkip)) {
@@ -2150,6 +2162,7 @@ function Invoke-AgyTestSuiteMatrix {
                 }
             }
         }
+        $tryCompleted = $true
     }
     finally {
         if ($null -ne $overallSw) {
@@ -2182,8 +2195,33 @@ function Invoke-AgyTestSuiteMatrix {
                 }
             }
         }
+        if (-not $tryCompleted) {
+            $runState.Failed = $true
+            if ($null -eq $runState.FirstFailExitCode) {
+                $runState.FirstFailExitCode = 1
+            }
+        }
         if ($null -ne $ramScratch -and (Get-Command 'Exit-TestRamScratch' -ErrorAction SilentlyContinue)) {
-            Exit-TestRamScratch -Handle $ramScratch -Quiet:$QuietPass
+            $effAlwaysClean = [bool]$AlwaysClean -or ([System.Environment]::GetEnvironmentVariable('AGY_TEST_ALWAYS_CLEAN', 'Process') -eq '1')
+            $exitCmd = Get-Command 'Exit-TestRamScratch' -ErrorAction SilentlyContinue
+            $exitParams = @{
+                Handle = $ramScratch
+            }
+            if ($null -ne $exitCmd) {
+                if ($exitCmd.Parameters.ContainsKey('Quiet')) {
+                    $exitParams['Quiet'] = ($QuietPass -and (-not $runState.Failed))
+                }
+                if ($exitCmd.Parameters.ContainsKey('Failed')) {
+                    $exitParams['Failed'] = [bool]$runState.Failed
+                }
+                if ($exitCmd.Parameters.ContainsKey('ExitCode')) {
+                    $exitParams['ExitCode'] = $runState.FirstFailExitCode
+                }
+                if ($exitCmd.Parameters.ContainsKey('AlwaysClean')) {
+                    $exitParams['AlwaysClean'] = [bool]$effAlwaysClean
+                }
+            }
+            Exit-TestRamScratch @exitParams
         }
         [System.Environment]::SetEnvironmentVariable('AGY_TEST_ORDER', $savedOrder, 'Process')
         [System.Environment]::SetEnvironmentVariable('AGY_TEST_SEED', $savedSeed, 'Process')
