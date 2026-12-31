@@ -578,8 +578,8 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'fsSafeDelete: unlinks NTFS junctions, async API, unsafe paths, and emptyDirectoryReparseSafeSync options',
-    fn: async () => {
+    name: 'fsSafeDelete: unlinks NTFS junctions, file symlinks, async API, unsafe paths, and emptyDirectoryReparseSafeSync options',
+    fn: async (t) => {
   const tmpRoot = makeTempDir('pc_fs_');
   try {
     const targetDir = path.join(tmpRoot, 'target');
@@ -602,6 +602,67 @@ const jsUnitCases = [
     assert.equal(fs.existsSync(container), true);
     assert.equal(fs.readdirSync(container).length, 0);
     assert.equal(fs.readFileSync(sentinel, 'utf8'), 'untouched');
+
+    // File symlink inside subDir (skipped cleanly on non-elevated Windows without symlink privilege)
+    const targetFile = path.join(tmpRoot, 'target.txt');
+    fs.writeFileSync(targetFile, 'original-content', 'utf8');
+    const subDir = path.join(tmpRoot, 'sub_with_file_link');
+    fs.mkdirSync(subDir);
+    const fileLink = path.join(subDir, 'file-link.txt');
+    let fileSymlinkCreated = false;
+    try {
+      fs.symlinkSync(targetFile, fileLink, 'file');
+      fileSymlinkCreated = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') {
+        throw err;
+      }
+    }
+    if (fileSymlinkCreated) {
+      assert.equal(deleteDirectorySafeSync(subDir), true);
+      assert.equal(fs.existsSync(subDir), false);
+      assert.equal(fs.existsSync(targetFile), true);
+      assert.equal(fs.readFileSync(targetFile, 'utf8'), 'original-content');
+      assert.equal(deleteDirectorySafeSync(path.join(subDir, 'missing-link')), false);
+    } else {
+      assert.equal(deleteDirectorySafeSync(path.join(subDir, 'missing-link')), false);
+    }
+
+    // Mocked lstatSync regression check for file-symlink reparse point unlink (always runs regardless of privilege)
+    for (const rmdirErrCode of ['ENOENT', 'ENOTDIR']) {
+      const mockFileLink = path.join(tmpRoot, `mock-file-link-${rmdirErrCode}.txt`);
+      let unlinkCalls = 0;
+      const origLstat = fs.lstatSync;
+      const origRmdir = fs.rmdirSync;
+      const origUnlink = fs.unlinkSync;
+      const mLstat = t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+        if (p === mockFileLink) {
+          return { isSymbolicLink: () => true, isDirectory: () => false };
+        }
+        return origLstat.call(fs, p, ...rest);
+      });
+      const mRmdir = t.mock.method(fs, 'rmdirSync', (p, ...rest) => {
+        if (p === mockFileLink) {
+          throw Object.assign(new Error(rmdirErrCode), { code: rmdirErrCode });
+        }
+        return origRmdir.call(fs, p, ...rest);
+      });
+      const mUnlink = t.mock.method(fs, 'unlinkSync', (p, ...rest) => {
+        if (p === mockFileLink) {
+          unlinkCalls += 1;
+          return;
+        }
+        return origUnlink.call(fs, p, ...rest);
+      });
+      try {
+        assert.equal(deleteDirectorySafeSync(mockFileLink), true);
+        assert.equal(unlinkCalls, 1);
+      } finally {
+        mUnlink.mock.restore();
+        mRmdir.mock.restore();
+        mLstat.mock.restore();
+      }
+    }
 
     // excludeNames (case-insensitive) + async emptyDirectoryReparseSafe / deleteDirectorySafe
     const asyncContainer = path.join(tmpRoot, 'async_container');

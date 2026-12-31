@@ -47,8 +47,7 @@ function unlinkReparsePointSync(trimmed) {
   try {
     fs.rmdirSync(trimmed);
     return true;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return false;
+  } catch {
     try {
       fs.unlinkSync(trimmed);
       return true;
@@ -59,8 +58,7 @@ function unlinkReparsePointSync(trimmed) {
         try {
           fs.rmdirSync(trimmed);
           return true;
-        } catch (err3) {
-          if (err3?.code === 'ENOENT') return false;
+        } catch {
           try {
             fs.unlinkSync(trimmed);
             return true;

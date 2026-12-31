@@ -13,8 +13,8 @@ Measured directly from repository source, test, and documentation files via shar
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 42 | 15702 | 15544 | — | — |
-| Tests | 14 | 8187 | 7904 | — | — |
+| Implementation | 42 | 15700 | 15542 | — | — |
+| Tests | 14 | 8246 | 7961 | — | — |
 | Documentation | 4 | — | — | 239 | 5889 |
 
 ## Per-Feature Breakdown
@@ -23,7 +23,7 @@ Measured directly from repository source, test, and documentation files via shar
 | :--- | ---: | ---: | ---: | ---: |
 | PowerShell Core, SafeDelete & Release Packaging | 5 | 1852 | 1 | 1040 |
 | RAMDisk Scratch & VM Memory Warm-Up | 2 | 1779 | 2 | 1787 |
-| Node.js Sidecar Bootstrap, IPC & Atomic I/O | 6 | 2802 | 1 | 2195 |
+| Node.js Sidecar Bootstrap, IPC & Atomic I/O | 6 | 2800 | 1 | 2254 |
 | Browser UI Toolkit & Theme Tokens | 4 | 352 | 1 | 731 |
 | Python Common Package | 2 | 189 | 1 | 413 |
 | Shared Test Runner, Browser Harness, SLoC & Gates | 17 | 7892 | 8 | 2021 |
