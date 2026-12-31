@@ -261,7 +261,17 @@ function Resolve-ChromiumCommand {
 
 function Get-PythonToolCandidates {
     [CmdletBinding()]
-    param()
+    param(
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$ExtraEnvVars = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$ExtraCandidates = @()
+    )
 
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -273,21 +283,30 @@ function Get-PythonToolCandidates {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($env:SERIAL_MONITOR_PYTHON)) {
-        & $addCand $env:SERIAL_MONITOR_PYTHON
+    if (-not [string]::IsNullOrWhiteSpace($env:AGY_PYTHON_PATH)) {
+        & $addCand $env:AGY_PYTHON_PATH
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        & $addCand (Join-Path $env:USERPROFILE '.platformio\penv\Scripts\python.exe')
-        & $addCand (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\versions\platformio\Scripts\python.exe')
-        & $addCand (Join-Path $env:USERPROFILE 'scoop\persist\uv\tools\platformio\Scripts\python.exe')
-        & $addCand (Join-Path $env:USERPROFILE 'pipx\venvs\platformio\Scripts\python.exe')
+    foreach ($ev in @($ExtraEnvVars)) {
+        if ([string]::IsNullOrWhiteSpace($ev)) { continue }
+        $evVal = [System.Environment]::GetEnvironmentVariable($ev.Trim(), 'Process')
+        if (-not [string]::IsNullOrWhiteSpace($evVal)) {
+            & $addCand $evVal
+        }
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-        & $addCand (Join-Path $env:APPDATA 'uv\tools\platformio\Scripts\python.exe')
+    foreach ($ec in @($ExtraCandidates)) {
+        if (-not [string]::IsNullOrWhiteSpace($ec)) {
+            & $addCand $ec
+        }
     }
 
+    $uvPythonRoots = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+        $uvPythonRoots.Add((Join-Path $env:APPDATA 'uv\python'))
+    }
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $uvPyRoot = Join-Path $env:USERPROFILE 'scoop\persist\uv\python\versions'
+        $uvPythonRoots.Add((Join-Path $env:USERPROFILE 'scoop\persist\uv\python\versions'))
+    }
+    foreach ($uvPyRoot in $uvPythonRoots) {
         if ([System.IO.Directory]::Exists($uvPyRoot)) {
             foreach ($pyExe in @(Get-ChildItem -LiteralPath $uvPyRoot -Filter 'python.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
                 & $addCand $pyExe.FullName
@@ -312,11 +331,21 @@ function Resolve-PythonToolCommand {
         [switch]$Optional,
 
         [Parameter(Mandatory = $false)]
-        [string]$RequireModule = ''
+        [string]$RequireModule = '',
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$ExtraEnvVars = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$ExtraCandidates = @()
     )
 
     $needsModule = -not [string]::IsNullOrWhiteSpace($RequireModule)
-    foreach ($c in @(Get-PythonToolCandidates)) {
+    foreach ($c in @(Get-PythonToolCandidates -ExtraEnvVars $ExtraEnvVars -ExtraCandidates $ExtraCandidates)) {
         if ([string]::IsNullOrWhiteSpace($c) -or (-not [System.IO.File]::Exists($c))) {
             continue
         }
@@ -342,10 +371,37 @@ function Resolve-PythonToolCommand {
     if ($Optional) {
         return $null
     }
-    if ($needsModule) {
-        throw "No Python executable with module '$RequireModule' found (checked SERIAL_MONITOR_PYTHON, PlatformIO penv, uv Python, and PATH)."
+
+    $checkedSources = New-Object System.Collections.Generic.List[string]
+    $checkedSources.Add('AGY_PYTHON_PATH')
+    foreach ($ev in @($ExtraEnvVars)) {
+        if (-not [string]::IsNullOrWhiteSpace($ev)) {
+            $checkedSources.Add($ev.Trim())
+        }
     }
-    throw 'No Python executable found (checked SERIAL_MONITOR_PYTHON, PlatformIO penv, uv Python, and PATH).'
+    $hasExtraCandidates = $false
+    foreach ($ec in @($ExtraCandidates)) {
+        if (-not [string]::IsNullOrWhiteSpace($ec)) {
+            $hasExtraCandidates = $true
+            break
+        }
+    }
+    if ($hasExtraCandidates) {
+        $checkedSources.Add('extra candidates')
+    }
+    $checkedSources.Add('uv Python')
+    $checkedSources.Add('PATH')
+    $checkedDesc = if ($checkedSources.Count -gt 1) {
+        (($checkedSources.GetRange(0, $checkedSources.Count - 1) -join ', ') + ', and ' + $checkedSources[$checkedSources.Count - 1])
+    }
+    else {
+        $checkedSources[0]
+    }
+
+    if ($needsModule) {
+        throw "No Python executable with module '$RequireModule' found (checked $checkedDesc)."
+    }
+    throw "No Python executable found (checked $checkedDesc)."
 }
 
 function Resolve-RuffCommand {

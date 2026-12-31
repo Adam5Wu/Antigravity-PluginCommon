@@ -53,7 +53,7 @@ class TestDataDirParity(unittest.TestCase):
             )
             self.assertEqual(
                 resolve_own_sidecar_data_dir(
-                    "serial-monitor",
+                    "sample-plugin",
                     "monitor",
                     env={
                         "ANTIGRAVITY_APP_DATA_DIR": custom_app,

@@ -96,15 +96,6 @@ jobs:
               }
             }
           }
-          if (Test-Path -LiteralPath 'provisioner\manifest-meta.json' -PathType Leaf) {
-            $metaJson = ([System.IO.File]::ReadAllText((Resolve-Path 'provisioner\manifest-meta.json').Path, $utf8Strict)) | ConvertFrom-Json
-            if ([string]$metaJson.version -ne $tagVer) {
-              throw "provisioner/manifest-meta.json version '$($metaJson.version)' does not match tag '$tag' ('$tagVer')."
-            }
-            if ($metaJson.PSObject.Properties['releaseTag'] -and [string]$metaJson.releaseTag -ne $tag) {
-              throw "provisioner/manifest-meta.json releaseTag '$($metaJson.releaseTag)' does not match tag '$tag'."
-            }
-          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -116,6 +107,24 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+
+      - name: Verify SLoC.md freshness
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hasSlocMd = Test-Path -LiteralPath 'SLoC.md' -PathType Leaf
+          $hasSlocCfg = Test-Path -LiteralPath 'sloc.config.json' -PathType Leaf
+          if ($hasSlocMd -or $hasSlocCfg) {
+            if (-not $hasSlocCfg) {
+              throw "Repository contains 'SLoC.md' without 'sloc.config.json'. Add root sloc.config.json before cutting a release."
+            }
+            if (-not (Test-Path -LiteralPath 'shared\test\Update-RepoSlocDoc.ps1' -PathType Leaf)) {
+              throw "Missing 'shared\test\Update-RepoSlocDoc.ps1'."
+            }
+            $global:LASTEXITCODE = 0
+            & 'shared\test\Update-RepoSlocDoc.ps1' -RepoRoot '.' -Check
+            if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Run lint checks
         shell: powershell

@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Unit tests for ps/TestRamScratch.ps1 (CRB RAMDisk scratch, locks, and orphan GC).
+    Unit tests for ps/TestRamScratch.ps1 (CRB RAMDisk scratch, process/pin locks, and failure retention).
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param()
@@ -52,7 +52,7 @@ try {
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'ANTIGRAVITY_APP_DATA_DIR',
-            'TEMP', 'TMP', 'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'TEMP', 'TMP', 'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'PYTHONDONTWRITEBYTECODE',
             'CI', 'GITHUB_ACTIONS'
         )
@@ -84,7 +84,6 @@ try {
             $env:TMP = $origMockTemp
             Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
             Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
-            Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
             Remove-Item Env:\CI -ErrorAction SilentlyContinue
             Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
 
@@ -95,7 +94,6 @@ try {
             Assert-Equal $env:TEMP $outerHandle.RunDir 'TEMP redirected to runDir'
             Assert-Equal $env:TMP $outerHandle.RunDir 'TMP redirected to runDir'
             Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $origMockTemp 'AGY_TEST_FIXED_TEMP_DIR set'
-            Assert-Equal $env:CRB_TEST_FIXED_TEMP_DIR $origMockTemp 'CRB_TEST_FIXED_TEMP_DIR set'
             Assert-Equal $env:AGY_TEST_RAM_SCRATCH_ACTIVE '1' 'Re-entrancy guard env set'
             Assert-Equal $env:PYTHONDONTWRITEBYTECODE '1' 'PYTHONDONTWRITEBYTECODE set'
             Assert-True ([System.IO.Directory]::Exists($outerHandle.RunDir)) 'RunDir exists on mock RAM drive'
@@ -129,24 +127,20 @@ try {
             Assert-True (-not [System.IO.Directory]::Exists($savedRunDir)) 'RunDir deleted after Exit-TestRamScratch'
             Assert-Equal $env:TEMP $origMockTemp 'TEMP restored after Exit-TestRamScratch'
             Assert-Equal $env:TMP $origMockTemp 'TMP restored after Exit-TestRamScratch'
+            Assert-True ($null -eq [System.Environment]::GetEnvironmentVariable('AGY_TEST_FIXED_TEMP_DIR', 'Process')) 'AGY_TEST_FIXED_TEMP_DIR cleared when previously unset'
             Assert-Equal (@(Get-ChildItem -LiteralPath $locksDir -Filter '*.json')).Count 0 'Outer lock removed on exit'
             Assert-True ($null -eq [System.Environment]::GetEnvironmentVariable('AGY_TEST_RAM_SCRATCH_ACTIVE', 'Process')) 'AGY_TEST_RAM_SCRATCH_ACTIVE cleared'
 
-            # Pre-existing AGY_TEST_FIXED_TEMP_DIR / CRB_TEST_FIXED_TEMP_DIR must be preserved and restored
+            # Pre-existing AGY_TEST_FIXED_TEMP_DIR must be preserved and restored
             $preFixedAgy = Join-Path $caseDir 'pre_fixed_agy'
-            $preFixedCrb = Join-Path $caseDir 'pre_fixed_crb'
             [void][System.IO.Directory]::CreateDirectory($preFixedAgy)
-            [void][System.IO.Directory]::CreateDirectory($preFixedCrb)
             $env:AGY_TEST_FIXED_TEMP_DIR = $preFixedAgy
-            $env:CRB_TEST_FIXED_TEMP_DIR = $preFixedCrb
             $hPreserved = Enter-TestRamScratch -ProjectName 'PreserveFixed' -MinFreeMB 1 -EstimatedRamDiskMB 64 -SkipMemWarmup -Quiet
             Assert-True $hPreserved.Active 'Enter-TestRamScratch active with pre-existing fixed temp'
             Assert-Equal $hPreserved.FixedTempDir $preFixedAgy 'FixedTempDir preserves existing AGY_TEST_FIXED_TEMP_DIR'
             Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $preFixedAgy 'AGY_TEST_FIXED_TEMP_DIR not clobbered'
-            Assert-Equal $env:CRB_TEST_FIXED_TEMP_DIR $preFixedCrb 'CRB_TEST_FIXED_TEMP_DIR not clobbered'
             Exit-TestRamScratch -Handle $hPreserved -Quiet
             Assert-Equal $env:AGY_TEST_FIXED_TEMP_DIR $preFixedAgy 'AGY_TEST_FIXED_TEMP_DIR restored after exit'
-            Assert-Equal $env:CRB_TEST_FIXED_TEMP_DIR $preFixedCrb 'CRB_TEST_FIXED_TEMP_DIR restored after exit'
         }
         finally {
             if ($null -ne $outerHandle -and $outerHandle.Active) {
@@ -175,7 +169,7 @@ try {
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'CI', 'GITHUB_ACTIONS'
         )
         $savedEnv = @{}
@@ -480,7 +474,7 @@ try {
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'AGY_TEST_ALWAYS_CLEAN',
             'PYTHONDONTWRITEBYTECODE', 'CI', 'GITHUB_ACTIONS'
         )
@@ -965,7 +959,7 @@ try {
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'PYTHONDONTWRITEBYTECODE',
             'CI', 'GITHUB_ACTIONS'
         )
@@ -1005,7 +999,6 @@ try {
             $env:TMP = $origMockTemp
             Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
             Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
-            Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
             Remove-Item Env:\CI -ErrorAction SilentlyContinue
             Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
 
@@ -1365,7 +1358,7 @@ try {
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'PYTHONDONTWRITEBYTECODE',
             'CI', 'GITHUB_ACTIONS'
         )
@@ -1407,7 +1400,6 @@ try {
             $env:TMP = $origMockTemp
             Remove-Item Env:\AGY_TEST_RAM_SCRATCH_ACTIVE -ErrorAction SilentlyContinue
             Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
-            Remove-Item Env:\CRB_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
             Remove-Item Env:\CI -ErrorAction SilentlyContinue
             Remove-Item Env:\GITHUB_ACTIONS -ErrorAction SilentlyContinue
 

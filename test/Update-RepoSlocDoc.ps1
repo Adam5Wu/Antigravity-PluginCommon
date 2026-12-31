@@ -9,13 +9,22 @@ param(
     [string]$RepoRoot = '.',
 
     [Parameter(Mandatory = $false)]
+    [string]$ConfigPath = '',
+
+    [Parameter(Mandatory = $false)]
     [string]$RepoName = '',
 
     [Parameter(Mandatory = $false)]
     [string]$OutputPath = '',
 
     [Parameter(Mandatory = $false)]
-    [string]$FeatureMapPath = '',
+    [switch]$IncludeShared,
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$ExcludePaths = @(),
+
+    [Parameter(Mandatory = $false)]
+    [string[]]$TestPatterns = @(),
 
     [Parameter(Mandatory = $false)]
     [switch]$Check,
@@ -40,33 +49,6 @@ Remove-Variable -Name _slocSharedRoot, _slocFileAtomicPath, _slocResolversPath -
 
 $script:SlocUtf8NoBomStrict = New-Object System.Text.UTF8Encoding($false, $true)
 $script:SlocUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-$script:RepoAliasMap = @{
-    'antigravity-plugincommon'      = 'Antigravity-PluginCommon'
-    'plugin-common'                 = 'Antigravity-PluginCommon'
-    'antigravity-cachedrambuild'    = 'Antigravity-CachedRAMBuild'
-    'cached-ram-build'              = 'Antigravity-CachedRAMBuild'
-    'antigravity-elevatedexecution' = 'Antigravity-ElevatedExecution'
-    'elevated-exec'                 = 'Antigravity-ElevatedExecution'
-    'antigravity-espremoteserial'   = 'Antigravity-ESPRemoteSerial'
-    'serial-monitor'                = 'Antigravity-ESPRemoteSerial'
-    'antigravity-zwappsscanner'     = 'Antigravity-ZWAppsScanner'
-    'esp-zw-app-scanner'            = 'Antigravity-ZWAppsScanner'
-}
-
-function ConvertTo-CanonicalRepoName {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$Candidate
-    )
-
-    $trimmed = $Candidate.Trim()
-    $lower = $trimmed.ToLowerInvariant()
-    if ($script:RepoAliasMap.ContainsKey($lower)) {
-        return $script:RepoAliasMap[$lower]
-    }
-    return $trimmed
-}
 
 function Get-GitRemoteRepoStem {
     [CmdletBinding()]
@@ -135,11 +117,16 @@ function Resolve-SlocRepoName {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$RootPath,
-        [Parameter(Mandatory = $false)][string]$ExplicitRepoName = ''
+        [Parameter(Mandatory = $false)][string]$ExplicitRepoName = '',
+        [Parameter(Mandatory = $false)][string]$ConfigRepoName = ''
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitRepoName)) {
-        return (ConvertTo-CanonicalRepoName -Candidate $ExplicitRepoName)
+        return $ExplicitRepoName.Trim()
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ConfigRepoName)) {
+        return $ConfigRepoName.Trim()
     }
 
     $pluginJsonPath = Join-Path $RootPath 'plugin.json'
@@ -147,42 +134,52 @@ function Resolve-SlocRepoName {
         $rawJson = Read-Utf8TextNoBomAware -Path $pluginJsonPath
         $parsed = $rawJson | ConvertFrom-Json
         if ($null -ne $parsed) {
-            foreach ($propName in @('id', 'name')) {
-                if ($parsed.PSObject.Properties[$propName]) {
-                    $val = [string]$parsed.$propName
-                    if (-not [string]::IsNullOrWhiteSpace($val)) {
-                        return (ConvertTo-CanonicalRepoName -Candidate $val)
+            if ($parsed.PSObject.Properties['repository'] -and $null -ne $parsed.repository) {
+                $rawRepo = $parsed.repository
+                $repoUrl = ''
+                if ($rawRepo -is [string]) {
+                    $repoUrl = $rawRepo
+                }
+                elseif ($rawRepo.PSObject.Properties['url'] -and ($rawRepo.url -is [string])) {
+                    $repoUrl = $rawRepo.url
+                }
+                if (-not [string]::IsNullOrWhiteSpace($repoUrl)) {
+                    $cleanRepo = $repoUrl.Trim().TrimEnd('/')
+                    if ($cleanRepo.EndsWith('.git', [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $cleanRepo = $cleanRepo.Substring(0, $cleanRepo.Length - 4)
+                    }
+                    $lastSep = [Math]::Max($cleanRepo.LastIndexOf('/'), $cleanRepo.LastIndexOf(':'))
+                    $stem = if ($lastSep -ge 0 -and ($lastSep + 1) -lt $cleanRepo.Length) {
+                        $cleanRepo.Substring($lastSep + 1)
+                    }
+                    else {
+                        $cleanRepo
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($stem)) {
+                        return $stem
                     }
                 }
             }
-            if ($parsed.PSObject.Properties['repository']) {
-                $repoField = ([string]$parsed.repository).Trim().TrimEnd('/')
-                if (-not [string]::IsNullOrWhiteSpace($repoField)) {
-                    $stem = $repoField.Substring($repoField.LastIndexOf('/') + 1)
-                    if ($stem.EndsWith('.git', [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $stem = $stem.Substring(0, $stem.Length - 4)
-                    }
-                    if (-not [string]::IsNullOrWhiteSpace($stem)) {
-                        return (ConvertTo-CanonicalRepoName -Candidate $stem)
+
+            foreach ($propName in @('id', 'name')) {
+                if ($parsed.PSObject.Properties[$propName] -and ($parsed.$propName -is [string])) {
+                    $val = $parsed.$propName.Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($val)) {
+                        return $val
                     }
                 }
             }
         }
-    }
-
-    if ([System.IO.File]::Exists((Join-Path $RootPath 'ps\TestRamScratch.ps1')) -and
-        [System.IO.File]::Exists((Join-Path $RootPath 'test\TestRunnerCore.ps1'))) {
-        return 'Antigravity-PluginCommon'
     }
 
     if (Test-Path -LiteralPath (Join-Path $RootPath '.git')) {
         $remoteStem = Get-GitRemoteRepoStem -RootPath $RootPath
         if (-not [string]::IsNullOrWhiteSpace($remoteStem)) {
-            return (ConvertTo-CanonicalRepoName -Candidate $remoteStem)
+            return $remoteStem
         }
     }
 
-    throw "Unable to resolve repository identity for '$RootPath' without relying on directory leaf name. Pass -RepoName explicitly."
+    throw "Unable to resolve repository identity for '$RootPath' without relying on directory leaf name. Pass -RepoName explicitly or set repoName in sloc.config.json."
 }
 
 function Read-Utf8TextNoBomAware {
@@ -198,144 +195,6 @@ function Read-Utf8TextNoBomAware {
         return $script:SlocUtf8NoBomStrict.GetString($payload)
     }
     return $script:SlocUtf8NoBomStrict.GetString($bytes)
-}
-
-function Get-BuiltinFeatureMaps {
-    [CmdletBinding()]
-    param()
-
-    return @{
-        'Antigravity-PluginCommon' = @(
-            @{
-                Name           = 'PowerShell Core, SafeDelete & Release Packaging'
-                Implementation = @('ps/SafeDelete.ps1', 'ps/FileAtomic.ps1', 'ps/ProcessLiveness.ps1', 'ps/Mirror-PluginFiles.ps1', 'ps/Build-PluginRelease.ps1')
-                Tests          = @('tests/Test-PluginCommon.ps1')
-            },
-            @{
-                Name           = 'RAMDisk Scratch & VM Memory Warm-Up'
-                Implementation = @('ps/TestRamScratch.ps1', 'ps/VmMemoryWarmup.ps1')
-                Tests          = @('tests/Test-PluginCommonScratch.ps1', 'tests/Test-PluginCommonWarmup.ps1')
-            },
-            @{
-                Name           = 'Node.js Sidecar Bootstrap, IPC & Atomic I/O'
-                Implementation = @('js/*.mjs')
-                Tests          = @('tests/Test-PluginCommonJs.mjs')
-            },
-            @{
-                Name           = 'Browser UI Toolkit & Theme Tokens'
-                Implementation = @('ui/*')
-                Tests          = @('tests/Test-PluginCommonBrowser.mjs')
-            },
-            @{
-                Name           = 'Python Common Package'
-                Implementation = @('py/**/*.py')
-                Tests          = @('tests/Test-PluginCommonPy.py')
-            },
-            @{
-                Name           = 'Shared Test Runner, Browser Harness, SLoC & Gates'
-                Implementation = @('test/*')
-                Tests          = @('tests/Run-PluginCommonChecks.ps1', 'tests/Test-PluginCommonQueue.ps1', 'tests/Test-PluginCommonRunner*.ps1', 'tests/Test-PluginCommonSloc.ps1')
-            },
-            @{
-                Name           = 'Lint Configs & Reusable CI/Release Workflows'
-                Implementation = @('lint/*.mjs', 'lint/*.psd1', '.github/workflows/*.yml')
-                Tests          = @()
-            }
-        )
-        'Antigravity-CachedRAMBuild' = @(
-            @{
-                Name           = 'CLI Wrappers, Junctions, Caching & RAMDisk Tools'
-                Implementation = @('tools/*.ps1', 'tools/*.py', 'tools/lib/*.ps1')
-                Tests          = @('tests/Test-BuildDirGitGuard.ps1', 'tests/Test-BuildEnvConfig.ps1', 'tests/Test-BuildEnvLifecycle.ps1', 'tests/Test-BuildEnvTempAndCcache.ps1', 'tests/Test-BuildLocksAndLiveness.ps1', 'tests/Test-CachedBuildAndTestCli.ps1', 'tests/Test-EncodingAndBuildMutex.ps1', 'tests/Test-ProjectKeyingAndConfig.ps1')
-            },
-            @{
-                Name           = 'High-IL AIM Provisioner & Release Builder'
-                Implementation = @('provisioner/**/*.ps1', 'scripts/Build-ProvisionerRelease.ps1')
-                Tests          = @('tests/Test-BuildProvisionerRelease.ps1', 'tests/Test-Provisioner*.ps1', 'tests/lib/TestProvisionerFixtures.ps1')
-            },
-            @{
-                Name           = 'Sidecar Manager Backend, PS Worker & IPC'
-                Implementation = @('sidecars/manager/*.mjs', 'sidecars/manager/actions/*.mjs', 'sidecars/manager/ps/*.ps1')
-                Tests          = @('tests/Test-SidecarActions*.mjs', 'tests/Test-SidecarBootAndAclDrift.mjs', 'tests/Test-SidecarInstaller.mjs', 'tests/Test-SidecarMigrationAndTrust.mjs', 'tests/Test-SidecarSecurity.mjs', 'tests/Test-SidecarStateAndLocks.mjs', 'tests/lib/sidecarFixture.mjs')
-            },
-            @{
-                Name           = 'Sidecar Web UI & Screenshots'
-                Implementation = @('sidecars/manager/app.js', 'sidecars/manager/index.html', 'sidecars/manager/styles.css', 'sidecars/manager/ui/*.js')
-                Tests          = @('tests/Test-SidecarUi.mjs', 'tests/Test-BrowserUi.mjs', 'scripts/screenshots/capture-screenshots.mjs')
-            },
-            @{
-                Name           = 'Plugin Registration, AgentTooling, Synergy & Runner'
-                Implementation = @('Register-Plugin.ps1', 'eslint.config.mjs', '.github/workflows/*.yml')
-                Tests          = @('tests/Run-ProgrammaticChecks.ps1', 'tests/Test-Registration.ps1', 'tests/Test-EncodingAndSyntax.ps1', 'tests/Test-AgentTooling*.ps1', 'tests/Test-CrossPlugin*.ps1', 'tests/lib/TestAssertions.ps1', 'tests/lib/TestConcurrency.ps1', 'tests/lib/TestGitFixtures.ps1', 'tests/lib/TestResolvers.ps1', 'tests/lib/TestRunspace.ps1', 'tests/lib/TestSynergyHelpers.ps1')
-            }
-        )
-        'Antigravity-ElevatedExecution' = @(
-            @{
-                Name           = 'Client CLI, Elevation Runner & Packaging'
-                Implementation = @('tools/Invoke-Elevated.ps1', 'Install-ElevationRunner.ps1', 'runner/*')
-                Tests          = @('tests/Test-Cli*.ps1', 'tests/Test-Decoder.ps1', 'tests/Test-InstallerAndPackaging.ps1', 'tests/Test-Packaging.ps1', 'tests/Test-RunnerManifest.ps1', 'tests/lib/CliTestHelpers.ps1')
-            },
-            @{
-                Name           = 'Sidecar Broker Backend, Pre-Flight & IPC'
-                Implementation = @('sidecars/broker/*.mjs', 'sidecars/broker/*.ps1')
-                Tests          = @('tests/Test-BrokerAuditAndCache.mjs', 'tests/Test-BrokerBootCache.mjs', 'tests/Test-BrokerExeFastPath.mjs', 'tests/Test-BrokerIpc*.mjs', 'tests/Test-Preflight*.ps1', 'tests/lib/brokerTestHarness.mjs')
-            },
-            @{
-                Name           = 'WinForms Helper & UAC Modals (C#)'
-                Implementation = @('sidecars/broker/helper/*.cs')
-                Tests          = @('tests/Test-BrokerModals*.ps1', 'tests/lib/ModalTestHelpers.ps1')
-            },
-            @{
-                Name           = 'Sidecar Web UI & Screenshots'
-                Implementation = @('sidecars/broker/app.js', 'sidecars/broker/index.html', 'sidecars/broker/styles.css', 'sidecars/broker/ui/*.js')
-                Tests          = @('tests/Test-BrokerUi.mjs', 'tests/Test-BrowserUi.mjs', 'scripts/screenshots/capture-screenshots.mjs', 'scripts/screenshots/Capture-ModalScreenshots.ps1')
-            },
-            @{
-                Name           = 'Registration, Lint, CI & Shared Test Infrastructure'
-                Implementation = @('Register-Plugin.ps1', 'eslint.config.mjs', '.github/workflows/*.yml')
-                Tests          = @('tests/Run-ProgrammaticChecks.ps1', 'tests/Test-EncodingAndSyntax.ps1', 'tests/TestKit.psm1', 'tests/lib/SecurityTestHelpers.psm1')
-            }
-        )
-        'Antigravity-ESPRemoteSerial' = @(
-            @{
-                Name           = 'Python Serial Broker, CLI & RFC2217 Flasher'
-                Implementation = @('tools/*.py', 'tools/_serial_monitor/*.py')
-                Tests          = @('tests/test_serial_monitor.py')
-            },
-            @{
-                Name           = 'Node.js Sidecar Monitor & Stream Manager'
-                Implementation = @('sidecars/monitor/*.mjs')
-                Tests          = @('tests/Test-SidecarApi.mjs', 'tests/Test-StreamManager.mjs', 'tests/lib/brokerFixture.mjs')
-            },
-            @{
-                Name           = 'Sidecar Web UI & Screenshots'
-                Implementation = @('sidecars/monitor/app.js', 'sidecars/monitor/index.html', 'sidecars/monitor/styles.css', 'sidecars/monitor/ui/*.js')
-                Tests          = @('tests/Test-UiApp.mjs', 'tests/Test-BrowserUi.mjs', 'tests/lib/app_harness.mjs', 'scripts/screenshots/capture-screenshots.mjs')
-            },
-            @{
-                Name           = 'Registration, Lint, CI & Test Orchestration'
-                Implementation = @('Register-Plugin.ps1', 'eslint.config.mjs', '.github/workflows/*.yml')
-                Tests          = @('tests/Run-ProgrammaticChecks.ps1', 'tests/Test-Registration.ps1', 'tests/Test-EncodingAndSyntax.ps1')
-            }
-        )
-        'Antigravity-ZWAppsScanner' = @(
-            @{
-                Name           = 'Node.js Subnet Scanner, State Store & Sidecar API'
-                Implementation = @('sidecars/scanner/*.mjs')
-                Tests          = @('tests/Test-ScannerUnit.mjs', 'tests/Test-SidecarApi.mjs')
-            },
-            @{
-                Name           = 'Sidecar Web UI & Screenshots'
-                Implementation = @('sidecars/scanner/app.js', 'sidecars/scanner/index.html', 'sidecars/scanner/styles.css', 'sidecars/scanner/ui/*.js')
-                Tests          = @('tests/Test-BrowserUi.mjs', 'scripts/screenshots/capture-screenshots.mjs')
-            },
-            @{
-                Name           = 'Registration, Lint, CI & Test Orchestration'
-                Implementation = @('Register-Plugin.ps1', 'eslint.config.mjs', '.github/workflows/*.yml')
-                Tests          = @('tests/Run-ProgrammaticChecks.ps1', 'tests/Test-Registration.ps1', 'tests/Test-EncodingAndSyntax.ps1')
-            }
-        )
-    }
 }
 
 function ConvertTo-GlobRegex {
@@ -375,76 +234,141 @@ function ConvertTo-GlobRegex {
     return New-Object System.Text.RegularExpressions.Regex ($sb.ToString(), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 
-function Resolve-FeatureMap {
+function ConvertTo-ExcludeRegex {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][string]$TargetRepoName,
-        [Parameter(Mandatory = $false)][string]$CustomMapPath = ''
+        [Parameter(Mandatory = $true)][string]$Pattern
     )
 
-    $rawFeatures = $null
-    if (-not [string]::IsNullOrWhiteSpace($CustomMapPath)) {
-        if (-not [System.IO.File]::Exists($CustomMapPath)) {
-            throw "FeatureMapPath not found: '$CustomMapPath'"
-        }
-        $parsed = (Read-Utf8TextNoBomAware -Path $CustomMapPath) | ConvertFrom-Json
-        if ($null -eq $parsed) {
-            throw "FeatureMapPath '$CustomMapPath' parsed to null."
-        }
-        if ($parsed -is [System.Array]) {
-            $rawFeatures = @($parsed)
-        }
-        elseif ($parsed.PSObject.Properties['features']) {
-            $rawFeatures = @($parsed.features)
-        }
-        else {
-            throw "FeatureMapPath '$CustomMapPath' must be a JSON array or an object with a 'features' array."
-        }
+    $norm = ($Pattern.Trim() -replace '\\', '/').TrimStart('/')
+    if ([string]::IsNullOrWhiteSpace($norm)) {
+        return $null
+    }
+    if ($norm.Contains('*') -or $norm.Contains('?')) {
+        return (ConvertTo-GlobRegex -Pattern $norm)
+    }
+    $bare = $norm.TrimEnd('/')
+    if ([string]::IsNullOrWhiteSpace($bare)) {
+        return $null
+    }
+    $escaped = [regex]::Escape($bare)
+    return New-Object System.Text.RegularExpressions.Regex ("^$escaped(?:/.*)?$", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+function Resolve-SlocConfig {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $false)][string]$ExplicitConfigPath = '',
+        [Parameter(Mandatory = $false)][bool]$HasIncludeSharedSwitch = $false,
+        [Parameter(Mandatory = $false)][bool]$IncludeSharedSwitchValue = $false,
+        [Parameter(Mandatory = $false)][string[]]$CliExcludePaths = @(),
+        [Parameter(Mandatory = $false)][bool]$HasTestPatternsParam = $false,
+        [Parameter(Mandatory = $false)][string[]]$CliTestPatterns = @()
+    )
+
+    $resolvedConfigPath = if ([string]::IsNullOrWhiteSpace($ExplicitConfigPath)) {
+        Join-Path $RootPath 'sloc.config.json'
+    }
+    elseif ([System.IO.Path]::IsPathRooted($ExplicitConfigPath)) {
+        [System.IO.Path]::GetFullPath($ExplicitConfigPath)
     }
     else {
-        $builtins = Get-BuiltinFeatureMaps
-        if (-not $builtins.ContainsKey($TargetRepoName)) {
-            throw "No built-in feature map exists for repository '$TargetRepoName'. Pass -FeatureMapPath explicitly."
+        $fromPwd = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExplicitConfigPath)
+        if ([System.IO.File]::Exists($fromPwd)) {
+            $fromPwd
         }
-        $rawFeatures = @($builtins[$TargetRepoName])
+        else {
+            $fromRoot = [System.IO.Path]::GetFullPath((Join-Path $RootPath $ExplicitConfigPath))
+            if ([System.IO.File]::Exists($fromRoot)) { $fromRoot } else { $fromPwd }
+        }
     }
+
+    if (-not [System.IO.File]::Exists($resolvedConfigPath)) {
+        throw "SLoC config file not found: '$resolvedConfigPath'"
+    }
+
+    $parsed = (Read-Utf8TextNoBomAware -Path $resolvedConfigPath) | ConvertFrom-Json
+    if ($null -eq $parsed -or ($parsed -is [System.Array])) {
+        throw "SLoC config '$resolvedConfigPath' must be a JSON object."
+    }
+
+    if (-not $parsed.PSObject.Properties['features'] -or $null -eq $parsed.features -or -not ($parsed.features -is [System.Array])) {
+        throw "SLoC config '$resolvedConfigPath' must define a non-empty 'features' array."
+    }
+    $rawFeatures = @($parsed.features)
+    if ($rawFeatures.Count -eq 0) {
+        throw "SLoC config '$resolvedConfigPath' contains zero features."
+    }
+
+    $configRepoName = ''
+    if ($parsed.PSObject.Properties['repoName'] -and ($parsed.repoName -is [string])) {
+        $configRepoName = $parsed.repoName.Trim()
+    }
+
+    $configIncludeShared = $false
+    if ($parsed.PSObject.Properties['includeShared'] -and $null -ne $parsed.includeShared) {
+        $configIncludeShared = [bool]$parsed.includeShared
+    }
+    $effIncludeShared = if ($HasIncludeSharedSwitch) { $IncludeSharedSwitchValue } else { $configIncludeShared }
+
+    $combinedExcludePatterns = New-Object System.Collections.Generic.List[string]
+    if ($parsed.PSObject.Properties['excludePaths'] -and $null -ne $parsed.excludePaths) {
+        if (-not ($parsed.excludePaths -is [System.Array])) {
+            throw "SLoC config '$resolvedConfigPath' field 'excludePaths' must be a JSON array."
+        }
+        foreach ($ep in @($parsed.excludePaths)) {
+            if ($null -ne $ep -and -not [string]::IsNullOrWhiteSpace([string]$ep)) {
+                $combinedExcludePatterns.Add([string]$ep)
+            }
+        }
+    }
+    foreach ($ep in @($CliExcludePaths)) {
+        if ($null -ne $ep -and -not [string]::IsNullOrWhiteSpace([string]$ep)) {
+            $combinedExcludePatterns.Add([string]$ep)
+        }
+    }
+    $excludeRegexes = @(
+        foreach ($pat in $combinedExcludePatterns) {
+            $rx = ConvertTo-ExcludeRegex -Pattern $pat
+            if ($null -ne $rx) { $rx }
+        }
+    )
+
+    $effectiveTestPatterns = if ($HasTestPatternsParam) {
+        @($CliTestPatterns | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    }
+    elseif (-not $parsed.PSObject.Properties['testPatterns'] -or $null -eq $parsed.testPatterns) {
+        @('tests/**')
+    }
+    else {
+        if (-not ($parsed.testPatterns -is [System.Array])) {
+            throw "SLoC config '$resolvedConfigPath' field 'testPatterns' must be a JSON array."
+        }
+        @($parsed.testPatterns | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    }
+    $testPatternRegexes = @($effectiveTestPatterns | ForEach-Object { ConvertTo-GlobRegex -Pattern $_ })
 
     $compiled = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $rawFeatures) {
-        if ($null -eq $entry) { continue }
-        $name = ''
-        $implRaw = @()
-        $testsRaw = @()
-
-        if ($entry -is [System.Collections.IDictionary]) {
-            $name = [string]$entry['Name']
-            $implRaw = @($entry['Implementation'])
-            $testsRaw = @($entry['Tests'])
+        if ($null -eq $entry) {
+            throw "SLoC config '$resolvedConfigPath' contains a null feature entry."
         }
-        else {
-            if ($entry.PSObject.Properties['name']) { $name = [string]$entry.name }
-            elseif ($entry.PSObject.Properties['Name']) { $name = [string]$entry.Name }
-
-            foreach ($ik in @('implementation', 'Implementation', 'impl', 'implementationPatterns')) {
-                if ($entry.PSObject.Properties[$ik] -and $null -ne $entry.$ik) {
-                    $implRaw = @($entry.$ik)
-                    break
-                }
-            }
-            foreach ($tk in @('tests', 'Tests', 'testPatterns')) {
-                if ($entry.PSObject.Properties[$tk] -and $null -ne $entry.$tk) {
-                    $testsRaw = @($entry.$tk)
-                    break
-                }
-            }
-        }
-
+        $name = if ($entry.PSObject.Properties['name'] -and ($entry.name -is [string])) { $entry.name.Trim() } else { '' }
         if ([string]::IsNullOrWhiteSpace($name)) {
-            throw 'Feature map entry is missing a non-empty Name.'
+            throw "Feature entry in '$resolvedConfigPath' is missing a non-empty 'name'."
+        }
+        if (-not $entry.PSObject.Properties['implementation'] -or $null -eq $entry.implementation -or -not ($entry.implementation -is [System.Array])) {
+            throw "Feature '$name' in '$resolvedConfigPath' is missing an 'implementation' glob array."
+        }
+        if (-not $entry.PSObject.Properties['tests'] -or $null -eq $entry.tests -or -not ($entry.tests -is [System.Array])) {
+            throw "Feature '$name' in '$resolvedConfigPath' is missing a 'tests' glob array."
         }
 
-        $implRegexes = @($implRaw | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ConvertTo-GlobRegex -Pattern ([string]$_) })
-        $testsRegexes = @($testsRaw | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ConvertTo-GlobRegex -Pattern ([string]$_) })
+        $implRaw = @($entry.implementation)
+        $testsRaw = @($entry.tests)
+        $implRegexes = @($implRaw | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ConvertTo-GlobRegex -Pattern ([string]$_) })
+        $testsRegexes = @($testsRaw | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ConvertTo-GlobRegex -Pattern ([string]$_) })
 
         $compiled.Add([pscustomobject]@{
             Name           = $name
@@ -459,22 +383,26 @@ function Resolve-FeatureMap {
         })
     }
 
-    if ($compiled.Count -eq 0) {
-        throw "Feature map for '$TargetRepoName' contains zero features."
+    return [pscustomobject]@{
+        ConfigPath         = $resolvedConfigPath
+        RepoName           = $configRepoName
+        IncludeShared      = $effIncludeShared
+        ExcludeRegexes     = $excludeRegexes
+        TestPatternRegexes = $testPatternRegexes
+        Features           = @($compiled.ToArray())
     }
-
-    return @($compiled.ToArray())
 }
 
 function Get-RepoTrackedAndUntrackedFiles {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$RootPath,
-        [Parameter(Mandatory = $true)][string]$TargetRepoName,
+        [Parameter(Mandatory = $false)][bool]$IncludeShared = $false,
+        [Parameter(Mandatory = $false)][System.Text.RegularExpressions.Regex[]]$ExcludeRegexes = @(),
         [Parameter(Mandatory = $false)][string]$ExcludedRelOutput = ''
     )
 
-    $excludeShared = ($TargetRepoName -cne 'Antigravity-PluginCommon')
+    $excludeShared = -not $IncludeShared
     $excludedRootDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($d in @('.git', 'dist', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache')) {
         [void]$excludedRootDirs.Add($d)
@@ -496,6 +424,11 @@ function Get-RepoTrackedAndUntrackedFiles {
         }
         if (-not [string]::IsNullOrWhiteSpace($ExcludedRelOutput) -and ($norm -ieq $ExcludedRelOutput)) {
             return $true
+        }
+        foreach ($erx in $ExcludeRegexes) {
+            if ($erx.IsMatch($norm)) {
+                return $true
+            }
         }
         return $false
     }
@@ -577,6 +510,16 @@ function Get-RepoTrackedAndUntrackedFiles {
                 }
                 $relDir = ($subDir.FullName.Substring($RootPath.Length).TrimStart('\', '/') -replace '\\', '/')
                 if ($excludeShared -and ($relDir -ieq 'shared' -or $relDir.StartsWith('shared/', [System.StringComparison]::OrdinalIgnoreCase))) {
+                    continue
+                }
+                $dirExcluded = $false
+                foreach ($erx in $ExcludeRegexes) {
+                    if ($erx.IsMatch($relDir)) {
+                        $dirExcluded = $true
+                        break
+                    }
+                }
+                if ($dirExcluded) {
                     continue
                 }
                 $dirStack.Push($subDir)
@@ -1544,7 +1487,15 @@ function Write-Utf8NoBomFile {
 
 $resolvedRootRaw = (Resolve-Path -LiteralPath $RepoRoot).Path.TrimEnd('\', '/')
 $resolvedRoot = if ($resolvedRootRaw -match '^[A-Za-z]:$') { "$resolvedRootRaw\" } else { $resolvedRootRaw }
-$resolvedRepoName = Resolve-SlocRepoName -RootPath $resolvedRoot -ExplicitRepoName $RepoName
+$slocConfig = Resolve-SlocConfig `
+    -RootPath $resolvedRoot `
+    -ExplicitConfigPath $ConfigPath `
+    -HasIncludeSharedSwitch ($PSBoundParameters.ContainsKey('IncludeShared')) `
+    -IncludeSharedSwitchValue ([bool]$IncludeShared) `
+    -CliExcludePaths $ExcludePaths `
+    -HasTestPatternsParam ($PSBoundParameters.ContainsKey('TestPatterns')) `
+    -CliTestPatterns $TestPatterns
+$resolvedRepoName = Resolve-SlocRepoName -RootPath $resolvedRoot -ExplicitRepoName $RepoName -ConfigRepoName $slocConfig.RepoName
 $resolvedOutputPath = if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     Join-Path $resolvedRoot 'SLoC.md'
 }
@@ -1558,8 +1509,12 @@ if ($resolvedOutputPath.StartsWith($rootWithSlash, [System.StringComparison]::Or
     $excludedRelOutput = ($resolvedOutputPath.Substring($rootWithSlash.Length) -replace '\\', '/').TrimStart('/')
 }
 
-$features = Resolve-FeatureMap -TargetRepoName $resolvedRepoName -CustomMapPath $FeatureMapPath
-$allRelFiles = Get-RepoTrackedAndUntrackedFiles -RootPath $resolvedRoot -TargetRepoName $resolvedRepoName -ExcludedRelOutput $excludedRelOutput
+$features = $slocConfig.Features
+$allRelFiles = Get-RepoTrackedAndUntrackedFiles `
+    -RootPath $resolvedRoot `
+    -IncludeShared $slocConfig.IncludeShared `
+    -ExcludeRegexes $slocConfig.ExcludeRegexes `
+    -ExcludedRelOutput $excludedRelOutput
 
 $codeExtSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($ext in @('.ps1', '.psm1', '.psd1', '.js', '.mjs', '.py', '.cs', '.html', '.css', '.yml', '.yaml')) {
@@ -1581,9 +1536,13 @@ foreach ($rel in $allRelFiles) {
         continue
     }
     if ($codeExtSet.Contains($ext)) {
-        $isTest = ($rel -match '(?i)^tests/') -or
-            ($rel -ieq 'scripts/screenshots/capture-screenshots.mjs') -or
-            ($rel -ieq 'scripts/screenshots/Capture-ModalScreenshots.ps1')
+        $isTest = $false
+        foreach ($trx in $slocConfig.TestPatternRegexes) {
+            if ($trx.IsMatch($rel)) {
+                $isTest = $true
+                break
+            }
+        }
         $category = if ($isTest) { 'Tests' } else { 'Implementation' }
         $codeEntries.Add([pscustomobject]@{
             RelativePath = $rel
@@ -1719,12 +1678,12 @@ foreach ($de in $docEntries) {
 $mdLines = New-Object 'System.Collections.Generic.List[string]'
 $mdLines.Add("# Codebase SLoC Summary ($resolvedRepoName)")
 $mdLines.Add('')
-$mdLines.Add('Measured directly from repository source, test, and documentation files via shared/test/Update-RepoSlocDoc.ps1 (or test/Update-RepoSlocDoc.ps1 in PluginCommon).')
+$mdLines.Add('Measured directly from repository source, test, and documentation files via Update-RepoSlocDoc.ps1.')
 $mdLines.Add('')
 $mdLines.Add('## Measurement Scope')
 $mdLines.Add('')
 $mdLines.Add('- Included code languages: PowerShell (ps1, psm1, psd1), JavaScript/ESM (js, mjs), Python (py), C# (cs), HTML (html), CSS (css), and YAML (yml, yaml).')
-$mdLines.Add('- Excluded paths and non-code assets: .git, dist, node_modules, Python caches, shared submodule in consumer repositories, SLoC.md itself, and non-code config/data/binary assets (json, toml, svg, png, LICENSE, .gitignore, .gitmodules).')
+$mdLines.Add('- Excluded paths and non-code assets: .git, dist, node_modules, Python caches, shared submodule when includeShared is false, configured excludePaths, SLoC.md itself, and non-code config/data/binary assets (json, toml, svg, png, LICENSE, .gitignore, .gitmodules).')
 $mdLines.Add('- Comment stripping: PowerShell uses the PowerShell AST Parser tokenizer, Python uses stdlib tokenize.generate_tokens with a state-machine fallback, and JavaScript/ESM, C#, CSS, HTML, and YAML use deterministic character-level state machines (preserving string literals, template interpolations, regex literals, and YAML block scalars).')
 $mdLines.Add('- Documentation metrics: physical lines and full-text word tokens across included Markdown files (excluding SLoC.md).')
 $mdLines.Add('')
@@ -1809,6 +1768,7 @@ if ($Check) {
         exit 1
     }
     Write-Host ("SLoC check passed: '{0}' is up to date." -f $resolvedOutputPath) -ForegroundColor Green
+    $global:LASTEXITCODE = 0
     if ($PassThru) {
         return $resultObj
     }

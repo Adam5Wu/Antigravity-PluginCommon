@@ -72,7 +72,7 @@ exit 0
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'AGY_TEST_ALWAYS_CLEAN',
             'PYTHONDONTWRITEBYTECODE', 'CI', 'GITHUB_ACTIONS'
         )
@@ -198,7 +198,7 @@ exit 0
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'AGY_TEST_ALWAYS_CLEAN',
             'PYTHONDONTWRITEBYTECODE', 'CI', 'GITHUB_ACTIONS'
         )
@@ -301,7 +301,7 @@ exit 0
 
         $envKeys = @(
             'CACHED_RAM_BUILD_DATA_DIR', 'TEMP', 'TMP',
-            'AGY_TEST_FIXED_TEMP_DIR', 'CRB_TEST_FIXED_TEMP_DIR',
+            'AGY_TEST_FIXED_TEMP_DIR',
             'AGY_TEST_RAM_SCRATCH_ACTIVE', 'AGY_TEST_ALWAYS_CLEAN',
             'PYTHONDONTWRITEBYTECODE', 'CI', 'GITHUB_ACTIONS'
         )

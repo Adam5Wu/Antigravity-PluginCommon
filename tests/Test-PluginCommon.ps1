@@ -162,9 +162,9 @@ try {
             args           = @('old.mjs')
             restart_policy = 'always'
             env            = [ordered]@{
-                KEEP_ME               = 'yes'
-                SERIAL_MONITOR_SCRIPT = 'stale'
-                CRB_TEST_STALE        = 'drop'
+                KEEP_ME              = 'yes'
+                SAMPLE_PLUGIN_SCRIPT = 'stale'
+                SAMPLE_TEST_STALE    = 'drop'
             }
             display_name   = 'Demo'
             has_web_ui     = $true
@@ -176,8 +176,8 @@ try {
             -DestPath $dstManifest `
             -CommandArgs @('main.mjs') `
             -SetEnv @{ CUSTOM_KEY = 'val' } `
-            -RemoveEnvKeys @('SERIAL_MONITOR_SCRIPT') `
-            -RemoveEnvPrefixes @('CRB_TEST_') `
+            -RemoveEnvKeys @('SAMPLE_PLUGIN_SCRIPT') `
+            -RemoveEnvPrefixes @('SAMPLE_TEST_') `
             -SyncTimestampEnvVar 'DEMO_SYNCED_AT'
 
         $rawBytes = [System.IO.File]::ReadAllBytes($dstManifest)
@@ -189,12 +189,12 @@ try {
         Assert-Equal $parsed.display_name 'Demo' 'extra metadata preserved'
         Assert-Equal $parsed.env.KEEP_ME 'yes' 'unrelated env preserved'
         Assert-Equal $parsed.env.CUSTOM_KEY 'val' 'SetEnv applied'
-        Assert-True ($null -eq $parsed.env.PSObject.Properties['SERIAL_MONITOR_SCRIPT']) 'RemoveEnvKeys applied'
-        Assert-True ($null -eq $parsed.env.PSObject.Properties['CRB_TEST_STALE']) 'RemoveEnvPrefixes applied'
+        Assert-True ($null -eq $parsed.env.PSObject.Properties['SAMPLE_PLUGIN_SCRIPT']) 'RemoveEnvKeys applied'
+        Assert-True ($null -eq $parsed.env.PSObject.Properties['SAMPLE_TEST_STALE']) 'RemoveEnvPrefixes applied'
         Assert-True (-not [string]::IsNullOrWhiteSpace($parsed.env.DEMO_SYNCED_AT)) 'SyncTimestampEnvVar populated'
     }
 
-    Register-TestCase 'Build-PluginRelease: deterministic zip, TODO.md exclusion, SharedInclude opt-in, extra assets & unified SHA256SUMS.txt' {
+    Register-TestCase 'Build-PluginRelease: deterministic zip, default exclusions, SharedInclude opt-in, extra assets & unified SHA256SUMS.txt' {
         $mockRepo = Join-Path $tempRoot 'mock_plugin_repo'
         foreach ($d in @('assets', 'docs', 'sidecars\demo', 'tests', 'shared\.git', 'shared\test', 'shared\tests', 'shared\ps', 'shared\js', 'shared\ui', 'shared\py\antigravity_common', 'scripts')) {
             [void][System.IO.Directory]::CreateDirectory((Join-Path $mockRepo $d))
@@ -205,6 +205,8 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'plugin.json'), '{"id":"demo-plugin","version":"1.2.3"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'sidecars\demo\package.json'), '{"name":"demo","version":"1.2.3"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'TODO.md'), '# Internal TODO', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'SLoC.md'), "# Codebase SLoC Summary`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'sloc.config.json'), '{"repoName":"Antigravity-Demo","features":[]}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'Register-Plugin.ps1'), "Write-Host 'hi'`r`n", $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'assets\logo.svg'), '<svg/>', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'assets\panel-dark.png'), 'png', $utf8NoBom)
@@ -260,6 +262,8 @@ try {
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
             Assert-True ($names -contains 'shared/ui/themeTokens.css') 'shared/ui/themeTokens.css bundled unconditionally'
             Assert-True (-not ($names -contains 'TODO.md')) 'TODO.md excluded by default'
+            Assert-True (-not ($names -contains 'SLoC.md')) 'SLoC.md excluded by default'
+            Assert-True (-not ($names -contains 'sloc.config.json')) 'sloc.config.json excluded by default'
             Assert-True (-not ($names -contains 'shared/ps/TestRamScratch.ps1')) 'shared/ps/TestRamScratch.ps1 excluded by default'
             Assert-True (-not ($names -contains 'shared/py/antigravity_common/data_dir.py')) 'shared/py/*.py excluded by default'
             Assert-True (-not ($names -contains 'assets/panel-dark.png')) 'Dev screenshots excluded'
@@ -324,7 +328,8 @@ try {
         [System.IO.File]::WriteAllText($fakeEslintCmd, '@echo off')
         $savedAgy = $env:AGY_NODE_PATH
         $savedSdk = $env:SIDECAR_SDK_LOADER
-        $savedPy = $env:SERIAL_MONITOR_PYTHON
+        $savedPy = $env:AGY_PYTHON_PATH
+        $savedExtraPy = $env:SAMPLE_EXTRA_PYTHON
         $savedPath = [System.Environment]::GetEnvironmentVariable('PATH', 'Process')
         $savedRunnerTemp = [System.Environment]::GetEnvironmentVariable('RUNNER_TEMP', 'Process')
         try {
@@ -338,11 +343,28 @@ try {
             Assert-True ($uri.StartsWith('file:///')) 'Loader URI starts with file:///'
 
             $fakePy = Join-Path $tempRoot 'python.exe'
+            $fakeExtraEnvPy = Join-Path $tempRoot 'extra-env-python.exe'
+            $fakeExtraCandPy = Join-Path $tempRoot 'extra-cand-python.exe'
+            $missingPy = Join-Path $tempRoot 'missing-agy-python.exe'
             [System.IO.File]::WriteAllText($fakePy, 'exe')
-            $env:SERIAL_MONITOR_PYTHON = $fakePy
-            Assert-Equal (Resolve-PythonToolCommand) $fakePy 'SERIAL_MONITOR_PYTHON override'
-            $pyCands = @(Get-PythonToolCandidates)
-            Assert-True ($pyCands.Count -ge 1 -and $pyCands[0] -eq $fakePy) 'Get-PythonToolCandidates starts with SERIAL_MONITOR_PYTHON'
+            [System.IO.File]::WriteAllText($fakeExtraEnvPy, 'exe')
+            [System.IO.File]::WriteAllText($fakeExtraCandPy, 'exe')
+
+            $env:AGY_PYTHON_PATH = $fakePy
+            $env:SAMPLE_EXTRA_PYTHON = $fakeExtraEnvPy
+            Assert-Equal (Resolve-PythonToolCommand) $fakePy 'AGY_PYTHON_PATH override'
+            $pyCands = @(Get-PythonToolCandidates -ExtraEnvVars @('SAMPLE_EXTRA_PYTHON') -ExtraCandidates @($fakeExtraCandPy))
+            Assert-True ($pyCands.Count -ge 3) 'Get-PythonToolCandidates returns AGY_PYTHON_PATH, ExtraEnvVars, and ExtraCandidates'
+            Assert-Equal $pyCands[0] $fakePy 'Priority 1: AGY_PYTHON_PATH'
+            Assert-Equal $pyCands[1] $fakeExtraEnvPy 'Priority 2: -ExtraEnvVars'
+            Assert-Equal $pyCands[2] $fakeExtraCandPy 'Priority 3: -ExtraCandidates'
+            Assert-Equal (Resolve-PythonToolCommand -ExtraEnvVars @('SAMPLE_EXTRA_PYTHON') -ExtraCandidates @($fakeExtraCandPy)) $fakePy 'Resolve-PythonToolCommand honors AGY_PYTHON_PATH priority'
+
+            # Invalid/non-existent AGY_PYTHON_PATH falls through cleanly to -ExtraEnvVars and -ExtraCandidates
+            $env:AGY_PYTHON_PATH = $missingPy
+            Assert-Equal (Resolve-PythonToolCommand -ExtraEnvVars @('SAMPLE_EXTRA_PYTHON') -ExtraCandidates @($fakeExtraCandPy)) $fakeExtraEnvPy 'Invalid AGY_PYTHON_PATH falls through to -ExtraEnvVars'
+            Remove-Item Env:\SAMPLE_EXTRA_PYTHON -ErrorAction SilentlyContinue
+            Assert-Equal (Resolve-PythonToolCommand -ExtraEnvVars @('SAMPLE_EXTRA_PYTHON') -ExtraCandidates @($fakeExtraCandPy)) $fakeExtraCandPy 'Invalid AGY_PYTHON_PATH falls through to -ExtraCandidates when ExtraEnvVars unset'
 
             # Resolve-EslintCommand explicit, missing -Optional, and missing throw
             Assert-Equal (Resolve-EslintCommand -EslintPath $fakeEslintCmd) $fakeEslintCmd 'Resolve-EslintCommand explicit EslintPath'
@@ -352,7 +374,7 @@ try {
             Assert-Throws { [void](Resolve-EslintCommand) } 'eslint' 'Resolve-EslintCommand throws when missing'
 
             # Resolve-PythonToolCommand -RequireModule with real Python (if available)
-            Remove-Item Env:\SERIAL_MONITOR_PYTHON -ErrorAction SilentlyContinue
+            Remove-Item Env:\AGY_PYTHON_PATH -ErrorAction SilentlyContinue
             $env:PATH = $savedPath
             $realPy = Resolve-PythonToolCommand -Optional
             if (-not [string]::IsNullOrWhiteSpace($realPy)) {
@@ -368,7 +390,8 @@ try {
             [System.Environment]::SetEnvironmentVariable('RUNNER_TEMP', $savedRunnerTemp, 'Process')
             if ($null -eq $savedAgy) { Remove-Item Env:\AGY_NODE_PATH -ErrorAction SilentlyContinue } else { $env:AGY_NODE_PATH = $savedAgy }
             if ($null -eq $savedSdk) { Remove-Item Env:\SIDECAR_SDK_LOADER -ErrorAction SilentlyContinue } else { $env:SIDECAR_SDK_LOADER = $savedSdk }
-            if ($null -eq $savedPy) { Remove-Item Env:\SERIAL_MONITOR_PYTHON -ErrorAction SilentlyContinue } else { $env:SERIAL_MONITOR_PYTHON = $savedPy }
+            if ($null -eq $savedPy) { Remove-Item Env:\AGY_PYTHON_PATH -ErrorAction SilentlyContinue } else { $env:AGY_PYTHON_PATH = $savedPy }
+            if ($null -eq $savedExtraPy) { Remove-Item Env:\SAMPLE_EXTRA_PYTHON -ErrorAction SilentlyContinue } else { $env:SAMPLE_EXTRA_PYTHON = $savedExtraPy }
         }
 
         $reportPath = Join-Path $tempRoot 'perf-report.json'
@@ -560,7 +583,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'plugin.json'), '{"id":"mini","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\package.json'), '{"name":"demo","type":"module","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{},"ui_config":{"views":[{"entrypoint":"SIDECAR_UI_ENTRYPOINT_AUX_PANE"}]}}', $utf8NoBom)
-        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md) or [Panel](sidecar://cached-ram-build/manager/).`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md) or [Panel](sidecar://sample-plugin/panel/).`n", $utf8NoBom)
         $goodReadme = @(
             '# Mini',
             '## Overview', 'Clean overview text.',
@@ -636,7 +659,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $bundleLinksRoot 'broken.json'), '{not-json', $utf8NoBom)
         [System.IO.File]::WriteAllText(
             (Join-Path $bundleLinksRoot 'README.md'),
-            "# Bundle`nSee [arch](docs/ARCH.md), [ok](<path with spaces.md>), [panel](sidecar://cached-ram-build/manager/), and [sc](<sidecar://cached-ram-build/manager/>).`nPath C:\Users\someone\repo ignored.`n",
+            "# Bundle`nSee [arch](docs/ARCH.md), [ok](<path with spaces.md>), [panel](sidecar://sample-plugin/panel/), and [sc](<sidecar://sample-plugin/panel/>).`nPath C:\Users\someone\repo ignored.`n",
             $utf8NoBom
         )
 

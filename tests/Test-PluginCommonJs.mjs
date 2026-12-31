@@ -35,7 +35,7 @@ import {
   ELEVATED_EXIT_CODES,
   REQUIRED_ELEVATED_PROTOCOL_VERSION,
   createElevatedIpcClient,
-  encodeProvisionerWireArgs,
+  encodePowerShellWireArgs,
   inspectElevatedRuntime,
 } from '../js/elevatedClient.mjs';
 import {
@@ -271,7 +271,7 @@ const jsUnitCases = [
   const ownOverride = path.join(os.tmpdir(), 'own_exe_dir');
   assert.equal(
     resolveOwnSidecarDataDir({
-      pluginId: 'serial-monitor',
+      pluginId: 'sample-plugin',
       sidecarName: 'monitor',
       env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: ownOverride, ANTIGRAVITY_APP_DATA_DIR: customApp },
       homeDir,
@@ -349,7 +349,7 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'elevatedClient: exit codes, encodeProvisionerWireArgs, and SSE IPC request',
+    name: 'elevatedClient: exit codes, encodePowerShellWireArgs, and SSE IPC request',
     fn: async () => {
   assert.deepEqual(ELEVATED_EXIT_CODES, {
     0: 'OK',
@@ -365,7 +365,7 @@ const jsUnitCases = [
   });
 
   assert.deepEqual(
-    encodeProvisionerWireArgs({
+    encodePowerShellWireArgs({
       Action: 'Mount',
       DriveLetter: 'R',
       ForceDismount: true,
@@ -376,20 +376,20 @@ const jsUnitCases = [
   );
 
   assert.deepEqual(
-    encodeProvisionerWireArgs(['-Action', 'Unmount', '-ForceDismount'], {
+    encodePowerShellWireArgs(['-Action', 'Unmount', '-ForceDismount'], {
       knownSwitches: ['ForceDismount'],
     }),
     ['-Action', 'Unmount', '-ForceDismount=true']
   );
 
-  assert.throws(() => encodeProvisionerWireArgs({ 'Bad-Key': '1' }));
-  assert.throws(() => encodeProvisionerWireArgs({ Action: '-Inject:Value' }));
+  assert.throws(() => encodePowerShellWireArgs({ 'Bad-Key': '1' }));
+  assert.throws(() => encodePowerShellWireArgs({ Action: '-Inject:Value' }));
 
   const tmpBrokerDir = makeTempDir('pc_elev_');
   try {
     const missingClient = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'cached-ram-build',
+      callerPlugin: 'sample-plugin',
       fetchImpl: async () => new Response(''),
     });
     assert.throws(() => missingClient.readRuntime(), (err) => err.exitCode === 1203);
@@ -422,7 +422,7 @@ const jsUnitCases = [
 
     const client = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'cached-ram-build',
+      callerPlugin: 'sample-plugin',
       fetchImpl: mockFetch,
     });
 
@@ -438,7 +438,7 @@ const jsUnitCases = [
     assert.equal(capturedReq.url, 'http://127.0.0.1:45123/ipc/requests');
     assert.equal(capturedReq.init.headers.Authorization, 'Bearer tok-xyz');
     assert.equal(capturedReq.body.protocolVersion, 2);
-    assert.equal(capturedReq.body.callerPlugin, 'cached-ram-build');
+    assert.equal(capturedReq.body.callerPlugin, 'sample-plugin');
     assert.equal(Object.hasOwn(capturedReq.body, 'script'), true);
     assert.equal(capturedReq.body.script, 'Write-Output "hi"');
     assert.equal(res.ok, true);
@@ -450,7 +450,7 @@ const jsUnitCases = [
     // FilePath mode must send protocolVersion: 2 and omit the script property completely
     const filePathClient = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'elevated-exec',
+      callerPlugin: 'sample-plugin',
       fetchImpl: mockFetch,
     });
     const fpRes = await filePathClient.request({
@@ -470,7 +470,7 @@ const jsUnitCases = [
     // Truncated SSE EOF without outcome/done event must fail closed with 1203 SIDECAR_UNAVAILABLE
     const truncatedClient = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'cached-ram-build',
+      callerPlugin: 'sample-plugin',
       fetchImpl: async () =>
         new Response(
           [
@@ -502,7 +502,7 @@ const jsUnitCases = [
     // Non-streaming resp.text() fallback EOF without outcome also fails closed with 1203
     const truncatedTextClient = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'cached-ram-build',
+      callerPlugin: 'sample-plugin',
       fetchImpl: async () => ({
         ok: true,
         status: 200,
@@ -533,7 +533,7 @@ const jsUnitCases = [
     ]) {
       const badClient = createElevatedIpcClient({
         dataDirResolver: () => tmpBrokerDir,
-        callerPlugin: 'cached-ram-build',
+        callerPlugin: 'sample-plugin',
         fetchImpl: async () =>
           new Response(badSse, {
             status: 200,
@@ -554,7 +554,7 @@ const jsUnitCases = [
     // Valid non-COMPLETED outcome without exitCode must never default exitCode to 0
     const failedNoCodeClient = createElevatedIpcClient({
       dataDirResolver: () => tmpBrokerDir,
-      callerPlugin: 'cached-ram-build',
+      callerPlugin: 'sample-plugin',
       fetchImpl: async () =>
         new Response('event: outcome\ndata: {"outcome":"FAILED","message":"boom"}\n\n', {
           status: 200,
@@ -811,7 +811,7 @@ const jsUnitCases = [
   assert.equal(ctl.trigger('k1', { payload: { b: 2 } }), 'confirmed');
   assert.equal(ctl.isArmed('k1'), false);
 
-  // Expiry invokes onExpire (ZW Refresh -> Re-scan pattern)
+  // Expiry invokes onExpire (Refresh -> Re-scan pattern)
   ctl.arm('scan', { ttlMs: 60, payload: { mode: 'refresh' } });
   await new Promise((r) => setTimeout(r, 95));
   assert.equal(ctl.isArmed('scan'), false);
@@ -837,7 +837,7 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'ui/sidecarClient: preserves CRB error attachment, ESP env/ok=false, and ZW signal/malformed JSON',
+    name: 'ui/sidecarClient: preserves error metadata attachment, ok:false handling, and signal/malformed JSON options',
     fn: async () => {
       const calls = [];
       const sidecarEnv = {
@@ -867,15 +867,15 @@ const jsUnitCases = [
       assert.equal(calls[1].via, 'fetch');
       assert.equal(calls[1].opts.headers.get('Content-Type'), 'application/json');
 
-      // Signal pass-through both as AbortSignal (CRB/EE) and as { signal } (ZW)
+      // Signal pass-through both as direct AbortSignal and as { signal } options object
       const ac = new AbortController();
-      await apiPostJson('/api/crb', { a: 1 }, ac.signal, fetchEnv);
+      await apiPostJson('/api/direct-signal', { a: 1 }, ac.signal, fetchEnv);
       assert.equal(calls[2].opts.signal, ac.signal);
-      await apiPost('/api/zw', { b: 2 }, { signal: ac.signal }, fetchEnv);
+      await apiPost('/api/opts-signal', { b: 2 }, { signal: ac.signal }, fetchEnv);
       assert.equal(calls[3].opts.signal, ac.signal);
 
-      // CRB error metadata attachment on !res.ok
-      const crbErrEnv = {
+      // Structured error metadata attachment on !res.ok
+      const errMetaEnv = {
         Headers,
         fetch: async () => ({
           ok: false,
@@ -892,7 +892,7 @@ const jsUnitCases = [
         }),
       };
       await assert.rejects(
-        () => apiPostJson('/api/action', { action: 'install' }, undefined, crbErrEnv),
+        () => apiPostJson('/api/action', { action: 'install' }, undefined, errMetaEnv),
         (err) =>
           err.message === 'Untrusted archive' &&
           err.httpStatus === 409 &&
@@ -907,7 +907,7 @@ const jsUnitCases = [
           !Object.hasOwn(err, 'state')
       );
 
-      // ESP HTTP 200 with ok: false throws by default, and respects throwOnOkFalse: false
+      // HTTP 200 with ok: false throws by default, and respects throwOnOkFalse: false
       const okFalseEnv = {
         Headers,
         fetch: async () => ({
@@ -942,8 +942,8 @@ const jsUnitCases = [
         () => apiPostJson('/api/bad', {}, undefined, badJson200Env),
         (err) => err.message === 'HTTP 200' && err.httpStatus === 200
       );
-      const zwRecovered = await apiPost('/api/zw-bad', {}, { allowMalformedJson: true }, badJson200Env);
-      assert.deepEqual(zwRecovered, {});
+      const recovered = await apiPost('/api/malformed-ok', {}, { allowMalformedJson: true }, badJson200Env);
+      assert.deepEqual(recovered, {});
 
       const badJson500Env = {
         Headers,
@@ -956,7 +956,7 @@ const jsUnitCases = [
         }),
       };
       await assert.rejects(
-        () => apiPost('/api/zw-err', {}, { allowMalformedJson: true }, badJson500Env),
+        () => apiPost('/api/malformed-err', {}, { allowMalformedJson: true }, badJson500Env),
         (err) => err.message === 'HTTP 502' && err.httpStatus === 502
       );
     },
@@ -1700,7 +1700,7 @@ const jsUnitCases = [
 
         const client = createElevatedIpcClient({
           dataDirResolver: () => tmpBrokerDir,
-          callerPlugin: 'cached-ram-build',
+          callerPlugin: 'sample-plugin',
           fetchImpl: mockFetch,
         });
 

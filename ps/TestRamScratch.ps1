@@ -1059,18 +1059,13 @@ function Enter-TestRamScratch {
     )
 
     $existingAgyFixed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_FIXED_TEMP_DIR', 'Process')
-    $existingCrbFixed = [System.Environment]::GetEnvironmentVariable('CRB_TEST_FIXED_TEMP_DIR', 'Process')
     $origTemp = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath().TrimEnd('\') }
     $fixedAgyTemp = if (-not [string]::IsNullOrWhiteSpace($existingAgyFixed)) {
         $existingAgyFixed
     }
-    elseif (-not [string]::IsNullOrWhiteSpace($existingCrbFixed)) {
-        $existingCrbFixed
-    }
     else {
         $origTemp
     }
-    $fixedCrbTemp = if (-not [string]::IsNullOrWhiteSpace($existingCrbFixed)) { $existingCrbFixed } else { $fixedAgyTemp }
 
     if ($env:AGY_TEST_RAM_SCRATCH_ACTIVE -eq '1') {
         return [pscustomobject]@{
@@ -1183,7 +1178,6 @@ function Enter-TestRamScratch {
             TEMP                        = [System.Environment]::GetEnvironmentVariable('TEMP', 'Process')
             TMP                         = [System.Environment]::GetEnvironmentVariable('TMP', 'Process')
             AGY_TEST_FIXED_TEMP_DIR     = $existingAgyFixed
-            CRB_TEST_FIXED_TEMP_DIR     = $existingCrbFixed
             AGY_TEST_RAM_SCRATCH_ACTIVE = [System.Environment]::GetEnvironmentVariable('AGY_TEST_RAM_SCRATCH_ACTIVE', 'Process')
             PYTHONDONTWRITEBYTECODE     = [System.Environment]::GetEnvironmentVariable('PYTHONDONTWRITEBYTECODE', 'Process')
         }
@@ -1191,7 +1185,6 @@ function Enter-TestRamScratch {
         $env:TEMP = $runDir
         $env:TMP = $runDir
         $env:AGY_TEST_FIXED_TEMP_DIR = $fixedAgyTemp
-        $env:CRB_TEST_FIXED_TEMP_DIR = $fixedCrbTemp
         $env:AGY_TEST_RAM_SCRATCH_ACTIVE = '1'
         $env:PYTHONDONTWRITEBYTECODE = '1'
 

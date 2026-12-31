@@ -11,8 +11,8 @@ This standard applies across `Antigravity-PluginCommon` and all Antigravity exte
 | `LICENSE` | Repository license file, copied into installed plugin bundles by `Register-Plugin.ps1`. |
 | `skills/<name>/SKILL.md` | Concise, agent-actionable guidance documenting the `ANTIGRAVITY_APP_DATA_DIR` resolution rule and linking to `README.md` instead of duplicating CLI blocks. |
 | `docs/ARCHITECTURE.md` | Module map and data flow; no version numbers in section titles and no restated tunable constants in prose (link to source or config). |
-| `docs/SECURITY.md` | Accurate trust boundaries (for example, Click-1 confirmation as informed consent and Windows UAC Click-2 as the OS security boundary; exact staging and multi-user ACL guarantees). |
-| Provider Contracts | Elevated Execution publishes `docs/IPC.md`; Cached RAM Build publishes `docs/CONSUMER_CONTRACT.md`. |
+| `docs/SECURITY.md` | Accurate trust boundaries, staging rules, and multi-user ACL guarantees. |
+| Provider Contracts | Provider plugins publish machine-readable or Markdown consumer contracts under `docs/`. |
 
 ## Conciseness and Hygiene Rules
 

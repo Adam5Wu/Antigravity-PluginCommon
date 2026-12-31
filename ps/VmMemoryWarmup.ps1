@@ -52,7 +52,7 @@ function Invoke-WithAgyVmWarmupMutex {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [string]$MutexName = 'Local\Crb-VmWarmup',
+        [string]$MutexName = 'Local\Antigravity-VmWarmup',
 
         [Parameter(Mandatory = $false)]
         [int]$TimeoutMs = 30000,
@@ -434,7 +434,7 @@ function Invoke-VmMemoryWarmup {
         [double]$MaxTotalSec = 0.0,
 
         [Parameter(Mandatory = $false)]
-        [string]$MutexName = 'Local\Crb-VmWarmup',
+        [string]$MutexName = 'Local\Antigravity-VmWarmup',
 
         [Parameter(Mandatory = $false)]
         [switch]$Quiet,

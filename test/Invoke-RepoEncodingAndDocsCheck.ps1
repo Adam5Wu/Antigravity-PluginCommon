@@ -253,20 +253,6 @@ if (-not $CheckRelativeLinksOnly -and ($RequirePluginManifest -or $hasPluginJson
                 }
             }
         }
-
-        if ($jsonMap.ContainsKey('provisioner\manifest-meta.json')) {
-            $metaJson = $jsonMap['provisioner\manifest-meta.json']
-            $metaVer = if ($metaJson.PSObject.Properties['version']) { [string]$metaJson.version } else { '' }
-            if ([string]::IsNullOrWhiteSpace($metaVer)) {
-                $errors.Add('provisioner\manifest-meta.json: missing non-empty version')
-            }
-            elseif (-not [string]::IsNullOrWhiteSpace($pluginVer) -and $metaVer -cne $pluginVer) {
-                $errors.Add("provisioner\manifest-meta.json: version '$metaVer' does not match plugin.json version '$pluginVer'")
-            }
-            if ($metaJson.PSObject.Properties['releaseTag'] -and [string]$metaJson.releaseTag -cne "v$metaVer") {
-                $errors.Add("provisioner\manifest-meta.json: releaseTag '$($metaJson.releaseTag)' expected 'v$metaVer'")
-            }
-        }
     }
 }
 

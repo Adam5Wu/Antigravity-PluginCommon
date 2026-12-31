@@ -39,6 +39,8 @@ param(
         '.ruff_cache',
         'node_modules',
         'TODO.md',
+        'SLoC.md',
+        'sloc.config.json',
         '*.log',
         '*.tmp',
         '*.lock',
@@ -104,17 +106,6 @@ if (-not $SkipVersionCheck) {
             if ([string]$pkgJson.version -ne $tagVersion) {
                 throw "Version mismatch: '$($pkgFile.FullName)' version='$($pkgJson.version)', expected '$tagVersion'."
             }
-        }
-    }
-
-    $provMetaPath = Join-Path $resolvedRepoRoot 'provisioner\manifest-meta.json'
-    if ([System.IO.File]::Exists($provMetaPath)) {
-        $provMeta = ([System.IO.File]::ReadAllText($provMetaPath, $utf8Strict)) | ConvertFrom-Json
-        if ([string]$provMeta.version -ne $tagVersion) {
-            throw "Version mismatch: provisioner/manifest-meta.json version='$($provMeta.version)', expected '$tagVersion'."
-        }
-        if ($provMeta.PSObject.Properties['releaseTag'] -and [string]$provMeta.releaseTag -ne $TagName) {
-            throw "Version mismatch: provisioner/manifest-meta.json releaseTag='$($provMeta.releaseTag)', expected '$TagName'."
         }
     }
 }

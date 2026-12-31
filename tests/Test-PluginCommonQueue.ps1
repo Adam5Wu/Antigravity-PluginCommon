@@ -116,7 +116,7 @@ public static class QueueHolderProgram {
             $script:PoolHookSawQueueHeld = $false
 
             $allWaiterOut = @(Invoke-AgyTestSuiteMatrix `
-                -Suites @([pscustomobject]@{ Name = 'WaiterSuite'; Kind = 'custom'; FilePath = 'cmd.exe'; Arguments = @('/d', '/c', 'echo DRIVE=%CRB_TEST_DRIVE_POOL% & echo [PASS] waiter_suite'); DriveQuota = 1; Weight = 10; CiSafe = $true }) `
+                -Suites @([pscustomobject]@{ Name = 'WaiterSuite'; Kind = 'custom'; FilePath = 'cmd.exe'; Arguments = @('/d', '/c', 'echo DRIVE=%AGY_TEST_DRIVE_POOL% & echo [PASS] waiter_suite'); DriveQuota = 1; Weight = 10; CiSafe = $true }) `
                 -ProjectName 'WaiterProj' `
                 -RepoRoot $caseDir `
                 -TestQueueMutexName $isoMutex `

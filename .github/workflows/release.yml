@@ -46,6 +46,14 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Verify SLoC.md freshness
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & 'test\Update-RepoSlocDoc.ps1' -RepoRoot '.' -Check
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run lint checks
         shell: powershell
         run: |

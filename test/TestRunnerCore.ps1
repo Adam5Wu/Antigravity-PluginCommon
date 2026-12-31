@@ -1424,7 +1424,7 @@ function Invoke-AgyTestSuiteMatrix {
         [Parameter(Mandatory = $false)][switch]$FailFast,
         [Parameter(Mandatory = $false)][string[]]$DrivePool = @(),
         [Parameter(Mandatory = $false)][AllowNull()][scriptblock]$ResolveDrivePool = $null,
-        [Parameter(Mandatory = $false)][string]$DrivePoolEnvVar = 'CRB_TEST_DRIVE_POOL',
+        [Parameter(Mandatory = $false)][string]$DrivePoolEnvVar = 'AGY_TEST_DRIVE_POOL',
         [Parameter(Mandatory = $false)][ValidateRange(1, 86400)][int]$TestQueueTimeoutSec = 600,
         [Parameter(Mandatory = $false)][switch]$NoTestQueue,
         [Parameter(Mandatory = $false)][string]$TestQueueMutexName = 'Local\Antigravity-TestRun-Queue',

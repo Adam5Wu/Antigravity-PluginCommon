@@ -1,0 +1,42 @@
+{
+  "repoName": "Antigravity-PluginCommon",
+  "includeShared": true,
+  "testPatterns": ["tests/**"],
+  "features": [
+    {
+      "name": "PowerShell Core, SafeDelete & Release Packaging",
+      "implementation": ["ps/SafeDelete.ps1", "ps/FileAtomic.ps1", "ps/ProcessLiveness.ps1", "ps/Mirror-PluginFiles.ps1", "ps/Build-PluginRelease.ps1"],
+      "tests": ["tests/Test-PluginCommon.ps1"]
+    },
+    {
+      "name": "RAMDisk Scratch & VM Memory Warm-Up",
+      "implementation": ["ps/TestRamScratch.ps1", "ps/VmMemoryWarmup.ps1"],
+      "tests": ["tests/Test-PluginCommonScratch.ps1", "tests/Test-PluginCommonWarmup.ps1"]
+    },
+    {
+      "name": "Node.js Sidecar Bootstrap, IPC & Atomic I/O",
+      "implementation": ["js/*.mjs"],
+      "tests": ["tests/Test-PluginCommonJs.mjs"]
+    },
+    {
+      "name": "Browser UI Toolkit & Theme Tokens",
+      "implementation": ["ui/*"],
+      "tests": ["tests/Test-PluginCommonBrowser.mjs"]
+    },
+    {
+      "name": "Python Common Package",
+      "implementation": ["py/**/*.py"],
+      "tests": ["tests/Test-PluginCommonPy.py"]
+    },
+    {
+      "name": "Shared Test Runner, Browser Harness, SLoC & Gates",
+      "implementation": ["test/*"],
+      "tests": ["tests/Run-PluginCommonChecks.ps1", "tests/Test-PluginCommonQueue.ps1", "tests/Test-PluginCommonRunner*.ps1", "tests/Test-PluginCommonSloc.ps1"]
+    },
+    {
+      "name": "Lint Configs & Reusable CI/Release Workflows",
+      "implementation": ["lint/*.mjs", "lint/*.psd1", ".github/workflows/*.yml"],
+      "tests": []
+    }
+  ]
+}

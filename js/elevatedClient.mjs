@@ -43,7 +43,7 @@ const ARRAY_PARAM_KEY_RE = /^-([A-Za-z0-9]+)$/;
 const COLON_INJECTION_RE = /^-.*:/;
 const CALLER_PLUGIN_RE = /^[a-z0-9-]+$/;
 
-export function encodeProvisionerWireArgs(paramsOrArray, { knownSwitches = null } = {}) {
+export function encodePowerShellWireArgs(paramsOrArray, { knownSwitches = null } = {}) {
   if (Array.isArray(paramsOrArray)) {
     const switchSet = knownSwitches instanceof Set ? knownSwitches : new Set(knownSwitches || []);
     const encoded = [];
@@ -51,7 +51,7 @@ export function encodeProvisionerWireArgs(paramsOrArray, { knownSwitches = null 
       const rawToken = String(paramsOrArray[i] ?? '');
       const keyMatch = rawToken.match(ARRAY_PARAM_KEY_RE);
       if (!keyMatch) {
-        throw new Error(`Invalid provisioner parameter token '${rawToken}'.`);
+        throw new Error(`Invalid PowerShell wire parameter token '${rawToken}'.`);
       }
       const key = keyMatch[1];
       if (switchSet.has(key)) {
@@ -59,7 +59,7 @@ export function encodeProvisionerWireArgs(paramsOrArray, { knownSwitches = null 
         continue;
       }
       if (i + 1 >= paramsOrArray.length || paramsOrArray[i + 1] === undefined || paramsOrArray[i + 1] === null) {
-        throw new Error(`Missing value for provisioner parameter '-${key}'.`);
+        throw new Error(`Missing value for PowerShell wire parameter '-${key}'.`);
       }
       const val = String(paramsOrArray[i + 1]);
       i += 1;
@@ -72,13 +72,13 @@ export function encodeProvisionerWireArgs(paramsOrArray, { knownSwitches = null 
   }
 
   if (!paramsOrArray || typeof paramsOrArray !== 'object') {
-    throw new Error('Provisioner parameters must be a plain object or token array.');
+    throw new Error('PowerShell wire parameters must be a plain object or token array.');
   }
 
   const encoded = [];
   for (const [key, rawVal] of Object.entries(paramsOrArray)) {
     if (!PARAM_KEY_RE.test(key)) {
-      throw new Error(`Invalid provisioner parameter key '${key}'.`);
+      throw new Error(`Invalid PowerShell wire parameter key '${key}'.`);
     }
     if (rawVal === undefined || rawVal === null || rawVal === false) {
       continue;

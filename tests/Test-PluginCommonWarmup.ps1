@@ -118,7 +118,7 @@ try {
             $script:CapturedRampMaxTotalSec = -1.0
             Set-Item -Path 'Function:\Invoke-WithAgyVmWarmupMutex' -Value {
                 param(
-                    [string]$MutexName = 'Local\Crb-VmWarmup',
+                    [string]$MutexName = 'Local\Antigravity-VmWarmup',
                     [int]$TimeoutMs = 30000,
                     [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock
                 )
@@ -171,7 +171,7 @@ try {
             # MutexTimeout returns non-throwing structured object with Reason='MutexTimeout'
             Set-Item -Path 'Function:\Invoke-WithAgyVmWarmupMutex' -Value {
                 param(
-                    [string]$MutexName = 'Local\Crb-VmWarmup',
+                    [string]$MutexName = 'Local\Antigravity-VmWarmup',
                     [int]$TimeoutMs = 30000,
                     [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock
                 )
