@@ -38,6 +38,7 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 - Repository CI (`ci.yml`) and reusable plugin CI and release workflows (`plugin-ci.yml`, `plugin-release.yml`).
 
 ### Changed
+- Upgraded GitHub Actions workflow dependencies (`actions/checkout`, `actions/setup-node`, `actions/setup-python`, and `actions/upload-artifact`) to native Node 24 v7 across `ci.yml`, `release.yml`, `plugin-ci.yml`, and `plugin-release.yml`.
 - Upgraded the automatic ESLint installer in `test/Invoke-PluginLint.ps1` from ESLint 9 to ESLint 10 to remove deprecated package warnings on Node 24 CI runners.
 - Updated `test/TestRunnerCore.ps1` (`Invoke-AgyTestSuiteMatrix`) to track completion and first failing exit codes across exceptions, splat `-Failed`, `-ExitCode`, `-AlwaysClean`, and `-Quiet` parameters onto `Exit-TestRamScratch`, preserve failure retention notices under `-QuietPass`, and honor `AGY_TEST_ALWAYS_CLEAN=1`; forwarded `-AlwaysClean` in `tests/Run-PluginCommonChecks.ps1` (`PsUnitRunnerScratch` and `PsUnitSloc` suites added).
 - Retired `Invoke-AgyTestOrphanGc` from `ps/TestRamScratch.ps1` (deferring expired scratch reaping solely to the Cached RAM Build sidecar timer and manual cleanup), updated `tests/Test-PluginCommonScratch.ps1` for retention and pin-lock cases, and documented the new scratch, browser hook, and SLoC standards in `TESTING_STANDARDS.md`.
