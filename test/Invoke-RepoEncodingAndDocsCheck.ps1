@@ -416,19 +416,42 @@ if (-not $SkipDocsCheck) {
             $errors.Add('Missing README.md')
         }
         else {
+            $readmeNoCode = [regex]::Replace($readmeEntry.Text, '```[\s\S]*?```', ' ')
             foreach ($sec in @(
                 '## Overview',
                 '## Quick Start / Install',
                 '## Usage',
                 '## Configuration / Env Vars',
-                '## Testing',
                 '## Troubleshooting',
                 '## Uninstall',
                 '## License'
             )) {
-                if ($readmeEntry.Text.IndexOf($sec, [System.StringComparison]::Ordinal) -lt 0) {
+                if ($readmeNoCode.IndexOf($sec, [System.StringComparison]::Ordinal) -lt 0) {
                     $errors.Add("README.md missing required section '$sec'")
                 }
+            }
+            if ([regex]::IsMatch($readmeNoCode, '(?m)^## Testing[ \t]*\r?$')) {
+                $errors.Add("README.md must not contain '## Testing' (move testing instructions to DEVELOPMENT.md)")
+            }
+        }
+
+        $devEntry = $mdFiles | Where-Object { $_.Rel -ieq 'DEVELOPMENT.md' } | Select-Object -First 1
+        if ($null -eq $devEntry) {
+            $errors.Add('Missing DEVELOPMENT.md')
+        }
+        else {
+            $devNoCode = [regex]::Replace($devEntry.Text, '```[\s\S]*?```', ' ')
+            foreach ($devSec in @(
+                '## Setup & Dev Registration',
+                '## Testing',
+                '## Screenshots & Docs Hygiene'
+            )) {
+                if (-not [regex]::IsMatch($devNoCode, ('(?m)^' + [regex]::Escape($devSec) + '[ \t]*\r?$'))) {
+                    $errors.Add("DEVELOPMENT.md missing required section '$devSec'")
+                }
+            }
+            if (-not [regex]::IsMatch($devNoCode, '\[[^\]]+\]\((?:<)?(?:\./)?shared/TESTING_STANDARDS\.md(?:[?#][^)\r\n>]+)?(?:>)?\)')) {
+                $errors.Add("DEVELOPMENT.md must include a relative Markdown link to 'shared/TESTING_STANDARDS.md'")
             }
         }
     }

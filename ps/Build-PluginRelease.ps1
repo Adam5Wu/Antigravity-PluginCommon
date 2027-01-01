@@ -38,6 +38,7 @@ param(
         '.pytest_cache',
         '.ruff_cache',
         'node_modules',
+        'DEVELOPMENT.md',
         'TODO.md',
         'SLoC.md',
         'sloc.config.json',

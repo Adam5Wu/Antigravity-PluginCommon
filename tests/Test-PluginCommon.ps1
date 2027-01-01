@@ -205,6 +205,7 @@ try {
 
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'plugin.json'), '{"id":"demo-plugin","version":"1.2.3"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'sidecars\demo\package.json'), '{"name":"demo","version":"1.2.3"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'DEVELOPMENT.md'), "# Dev Guide`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'TODO.md'), '# Internal TODO', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'SLoC.md'), "# Codebase SLoC Summary`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'sloc.config.json'), '{"repoName":"Antigravity-Demo","features":[]}', $utf8NoBom)
@@ -264,6 +265,7 @@ try {
             Assert-True ($names -contains 'shared/js/classicUiBundle.mjs') 'shared classicUiBundle.mjs runtime JS included'
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
             Assert-True ($names -contains 'shared/ui/themeTokens.css') 'shared/ui/themeTokens.css bundled unconditionally'
+            Assert-True (-not ($names -contains 'DEVELOPMENT.md')) 'DEVELOPMENT.md excluded by default'
             Assert-True (-not ($names -contains 'TODO.md')) 'TODO.md excluded by default'
             Assert-True (-not ($names -contains 'SLoC.md')) 'SLoC.md excluded by default'
             Assert-True (-not ($names -contains 'sloc.config.json')) 'sloc.config.json excluded by default'
@@ -580,25 +582,32 @@ try {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
         $miniRepo = Join-Path $tempRoot 'mini_plugin_docs'
-        foreach ($d in @('docs', 'sidecars\demo')) {
+        foreach ($d in @('docs', 'sidecars\demo', 'shared')) {
             [void][System.IO.Directory]::CreateDirectory((Join-Path $miniRepo $d))
         }
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'plugin.json'), '{"id":"mini","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\package.json'), '{"name":"demo","type":"module","version":"1.0.0"}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'sidecars\demo\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{},"ui_config":{"views":[{"entrypoint":"SIDECAR_UI_ENTRYPOINT_AUX_PANE"}]}}', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'docs\ARCH.md'), "# Architecture`nSee [README](../README.md) or [Panel](sidecar://sample-plugin/panel/).`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'shared\TESTING_STANDARDS.md'), "# Testing Standards`n", $utf8NoBom)
         $goodReadme = @(
             '# Mini',
             '## Overview', 'Clean overview text.',
-            '## Quick Start / Install', 'Install steps.',
+            '## Quick Start / Install', 'Install steps from release zip. See `DEVELOPMENT.md` for source builds.',
             '## Usage', 'Usage text.',
             '## Configuration / Env Vars', 'Env vars.',
-            '## Testing', 'See [architecture](docs/ARCH.md).',
             '## Troubleshooting', 'Troubleshooting.',
             '## Uninstall', 'Uninstall.',
             '## License', 'MIT.'
         ) -join "`n"
+        $goodDevMd = @(
+            '# Development',
+            '## Setup & Dev Registration', 'Clone recursively and register with `-LinkSource`.',
+            '## Testing', 'Follow [shared/TESTING_STANDARDS.md](shared/TESTING_STANDARDS.md) and see [architecture](docs/ARCH.md).',
+            '## Screenshots & Docs Hygiene', 'Keep docs concise.'
+        ) -join "`n"
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'README.md'), "$goodReadme`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'DEVELOPMENT.md'), "$goodDevMd`n", $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $miniRepo 'run.ps1'), "Write-Host 'ok'`r`n", $utf8Bom)
 
         $invokeIsolatedPsScript = {
@@ -633,6 +642,39 @@ try {
             Quiet           = $true
         }
         Assert-Equal $okRes.ExitCode 0 ("Clean mini repo should pass encoding/docs gate: $($okRes.Output)")
+
+        # Consumer README.md must not contain ## Testing
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'README.md'), "$goodReadme`n## Testing`nMoved.`n", $utf8NoBom)
+        $badTestingInReadme = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot        = $miniRepo
+            SkipNodeCheck   = $true
+            SkipPythonCheck = $true
+        }
+        Assert-True ($badTestingInReadme.ExitCode -ne 0) 'Consumer README.md containing ## Testing must fail'
+        Assert-True ($badTestingInReadme.Output -match "README\.md must not contain '## Testing'") 'Expected forbidden ## Testing message'
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'README.md'), "$goodReadme`n", $utf8NoBom)
+
+        # Missing DEVELOPMENT.md must fail
+        [System.IO.File]::Delete((Join-Path $miniRepo 'DEVELOPMENT.md'))
+        $missingDev = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot        = $miniRepo
+            SkipNodeCheck   = $true
+            SkipPythonCheck = $true
+        }
+        Assert-True ($missingDev.ExitCode -ne 0) 'Missing DEVELOPMENT.md must fail'
+        Assert-True ($missingDev.Output -match 'Missing DEVELOPMENT\.md') 'Expected Missing DEVELOPMENT.md message'
+
+        # DEVELOPMENT.md missing required section and shared/TESTING_STANDARDS.md relative link must fail
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'DEVELOPMENT.md'), "# Dev`n## Setup & Dev Registration`nOk.`n## Testing`nNo link.`n", $utf8NoBom)
+        $badDev = & $invokeIsolatedPsScript $gateScript @{
+            RepoRoot        = $miniRepo
+            SkipNodeCheck   = $true
+            SkipPythonCheck = $true
+        }
+        Assert-True ($badDev.ExitCode -ne 0) 'Incomplete DEVELOPMENT.md must fail'
+        Assert-True ($badDev.Output -match "DEVELOPMENT\.md missing required section '## Screenshots & Docs Hygiene'") 'Missing DEVELOPMENT.md section detected'
+        Assert-True ($badDev.Output -match "relative Markdown link to 'shared/TESTING_STANDARDS\.md'") 'Missing TESTING_STANDARDS.md link detected'
+        [System.IO.File]::WriteAllText((Join-Path $miniRepo 'DEVELOPMENT.md'), "$goodDevMd`n", $utf8NoBom)
 
         # Broken relative link + stale timing + machine path + extra forbidden token
         $badMd = Join-Path $miniRepo 'docs\BAD.md'

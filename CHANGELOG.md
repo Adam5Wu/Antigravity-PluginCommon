@@ -4,6 +4,9 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Split consumer plugin documentation standards in `DOCS_STYLE.md`, `test/Invoke-RepoEncodingAndDocsCheck.ps1`, `ps/Build-PluginRelease.ps1`, and `test/ReleaseSmokeCheck.ps1`: consumer `README.md` files now enforce a seven-section end-user layout (forbidding `## Testing`), while repo-only `DEVELOPMENT.md` files hold Setup & Dev Registration, Testing (requiring a relative Markdown link to `shared/TESTING_STANDARDS.md`), and Screenshots & Docs Hygiene and are excluded from release archives and installed plugin bundles.
+
 ## [1.0.0] - 2027-01-01
 
 ### Added

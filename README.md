@@ -14,7 +14,7 @@ Consumer repositories mount this repository at `shared` and configure recursive 
 git submodule add -b dev https://github.com/Adam5Wu/Antigravity-PluginCommon.git shared
 ```
 
-Release archives built through the shared packager (`ps/Build-PluginRelease.ps1`) stream validated runtime entries directly into the distributable zip, exclude `TODO.md`, `SLoC.md`, and `sloc.config.json` by default, and unconditionally bundle core shared runtime helpers (LICENSE, PsPrimitives.ps1, SafeDelete.ps1, FileAtomic.ps1, ProcessLiveness.ps1, Mirror-PluginFiles.ps1, JavaScript modules, and UI modules) so standalone installation works without git. Optional runtime files such as `ps/TestRamScratch.ps1` and `py/*.py` are excluded unless explicitly requested with the `-SharedInclude` parameter (or `shared_include` in `plugin-release.yml`), keeping Python runtime bundling decoupled from `has_python`.
+Release archives built through the shared packager (`ps/Build-PluginRelease.ps1`) stream validated runtime entries directly into the distributable zip, exclude `DEVELOPMENT.md`, `TODO.md`, `SLoC.md`, and `sloc.config.json` by default, and unconditionally bundle core shared runtime helpers (LICENSE, PsPrimitives.ps1, SafeDelete.ps1, FileAtomic.ps1, ProcessLiveness.ps1, Mirror-PluginFiles.ps1, JavaScript modules, and UI modules) so standalone installation works without git. Optional runtime files such as `ps/TestRamScratch.ps1` and `py/*.py` are excluded unless explicitly requested with the `-SharedInclude` parameter (or `shared_include` in `plugin-release.yml`), keeping Python runtime bundling decoupled from `has_python`.
 
 ## Layout
 
