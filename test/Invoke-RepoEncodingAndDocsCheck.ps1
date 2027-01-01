@@ -46,6 +46,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestCliResolvers.ps1')
+. (Join-Path $PSScriptRoot 'ProcessCapture.ps1')
 
 $resolvedRoot = (Resolve-Path -LiteralPath $RepoRoot).Path.TrimEnd('\', '/')
 $rootFullInput = if ($resolvedRoot -match '^[A-Za-z]:$') { "$resolvedRoot\" } else { $resolvedRoot }
@@ -266,56 +267,36 @@ if (-not $CheckRelativeLinksOnly -and -not $SkipNodeCheck -and $jsFiles.Count -g
         $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
         $launch = Resolve-NodeLaunchSpec -NodePath $nodeExe
         $jsListJson = ConvertTo-Json -InputObject @($jsFiles.ToArray()) -Compress
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $launch.FilePath
-        if ($launch.UseCmd) {
-            $psi.Arguments = "/d /c `"`"$($launch.CmdPath)`" `"$checkSyntaxScript`" --stdin --json`""
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $capRes = if ($launch.UseCmd) {
+            Invoke-AgyCapturedProcess `
+                -FilePath 'cmd.exe' `
+                -RawArguments ("/d /c `"`"$($launch.CmdPath)`" `"$checkSyntaxScript`" --stdin --json`"") `
+                -Environment $launch.Env `
+                -StdIn $jsListJson `
+                -OutputEncoding $utf8NoBom
         }
         else {
-            $psi.Arguments = "`"$checkSyntaxScript`" --stdin --json"
+            Invoke-AgyCapturedProcess `
+                -FilePath $launch.FilePath `
+                -Arguments @($checkSyntaxScript, '--stdin', '--json') `
+                -Environment $launch.Env `
+                -StdIn $jsListJson `
+                -OutputEncoding $utf8NoBom
         }
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $psi.StandardOutputEncoding = $utf8NoBom
-        $psi.StandardErrorEncoding = $utf8NoBom
-        foreach ($lk in $launch.Env.Keys) {
-            $psi.EnvironmentVariables[$lk] = $launch.Env[$lk]
-        }
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        try {
-            if (-not $proc.Start()) { throw "Failed starting Node syntax check." }
-            $stdinBytes = $utf8NoBom.GetBytes($jsListJson)
-            if ($stdinBytes.Length -gt 0) {
-                $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
-                $proc.StandardInput.BaseStream.Flush()
-            }
-            $proc.StandardInput.Close()
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
-            $proc.WaitForExit()
-            $stdOut = $outTask.Result
-            $stdErr = $errTask.Result
-            if ($proc.ExitCode -ne 0) {
-                $parsedErrs = $null
-                try { $parsedErrs = $stdOut | ConvertFrom-Json } catch {}
-                if ($null -ne $parsedErrs) {
-                    foreach ($pe in @($parsedErrs)) {
-                        $errors.Add("node --check failed for '$($pe.file)' (exit $($pe.code)): $($pe.error)")
-                    }
-                }
-                else {
-                    $errors.Add("checkSyntax.mjs failed (exit $($proc.ExitCode)): $stdErr $stdOut")
+        if ($capRes.TimedOut -or $capRes.ExitCode -ne 0) {
+            $stdOut = $capRes.Stdout
+            $stdErr = $capRes.Stderr
+            $parsedErrs = $null
+            try { $parsedErrs = $stdOut | ConvertFrom-Json } catch {}
+            if ($null -ne $parsedErrs) {
+                foreach ($pe in @($parsedErrs)) {
+                    $errors.Add("node --check failed for '$($pe.file)' (exit $($pe.code)): $($pe.error)")
                 }
             }
-        }
-        finally {
-            try { $proc.Dispose() } catch {}
+            else {
+                $errors.Add("checkSyntax.mjs failed (exit $($capRes.ExitCode)): $stdErr $stdOut")
+            }
         }
     }
 }

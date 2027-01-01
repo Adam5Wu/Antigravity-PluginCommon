@@ -36,82 +36,11 @@ jobs:
             throw "CHANGELOG.md does not contain a matching '## [$tagVer]' release heading for tag '$tag'."
           }
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Verify PluginCommon
+        uses: ./.github/actions/verify
         with:
-          node-version: '24'
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-
-      - name: Verify SLoC.md freshness
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $global:LASTEXITCODE = 0
-          & 'test\Update-RepoSlocDoc.ps1' -RepoRoot '.' -Check
-          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run lint checks
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $global:LASTEXITCODE = 0
-          & 'test\Invoke-PluginLint.ps1' `
-            -RepoRoot '.' `
-            -EslintConfig 'lint\eslint.config.mjs' `
-            -EslintTargets @('js', 'lint', 'ui', 'test', 'tests') `
-            -HasPython `
-            -PythonPaths @('py', 'test', 'tests') `
-            -PsPaths @('ps', 'test', 'tests') `
-            -PsaSettingsPath 'lint\PSScriptAnalyzerSettings.psd1' `
-            -RuffConfigPath 'lint\ruff.toml' `
-            -IncludeShared `
-            -InstallMissingTools
-          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run PluginCommon checks (WinPS 5.1)
-        shell: powershell
-        env:
-          AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $reportPath = Join-Path $env:RUNNER_TEMP 'ci-report.json'
-          $global:LASTEXITCODE = 0
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -CiOnly -JsonReport $reportPath
-          $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
-          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY) -and [System.IO.File]::Exists($reportPath)) {
-            try {
-              $rep = ([System.IO.File]::ReadAllText($reportPath)) | ConvertFrom-Json
-              $modeProp = $rep.PSObject.Properties['orderMode']
-              $seedProp = $rep.PSObject.Properties['orderSeed']
-              $modeVal = if ($null -ne $modeProp) { [string]$modeProp.Value } else { '' }
-              $seedVal = if ($null -ne $seedProp -and $null -ne $seedProp.Value) { [string]$seedProp.Value } else { '' }
-              if (-not [string]::IsNullOrWhiteSpace($modeVal) -and -not [string]::IsNullOrWhiteSpace($seedVal)) {
-                $summaryLines = @(
-                  "### Test Order Replay (plugin-common)",
-                  "- Mode: ``$modeVal`` | Seed: ``$seedVal``",
-                  "- Replay: ``powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-PluginCommonChecks.ps1 -Order $modeVal -OrderSeed $seedVal``",
-                  ""
-                )
-                [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summaryLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
-              }
-            }
-            catch {
-              Write-Host "Notice: unable to parse CI report '$reportPath' for step summary: $($_.Exception.Message)"
-            }
-          }
-          if ($exitCode -ne 0) { exit $exitCode }
-
-      - name: Upload browser UI failure artifacts
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: browser-ui-failure-plugin-common-release
-          path: ${{ runner.temp }}\browser-ui-artifacts
-          if-no-files-found: ignore
+          check_sloc: 'true'
+          artifact_name: browser-ui-failure-plugin-common-release
 
       - name: Publish GitHub Release idempotently
         shell: pwsh

@@ -6,70 +6,14 @@
 
 Set-StrictMode -Version Latest
 
-function Format-NativeCommandArgument {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Argument
-    )
-
-    if ($Argument.Length -eq 0) {
-        return '""'
+if ((-not (Get-Command 'Join-NativeCommandArgs' -ErrorAction SilentlyContinue)) -or
+    (-not (Get-Command 'Format-NativeCommandArgument' -ErrorAction SilentlyContinue))) {
+    $_agyPsPrimitivesPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'ps\PsPrimitives.ps1'
+    if (-not [System.IO.File]::Exists($_agyPsPrimitivesPath)) {
+        throw "Required shared PsPrimitives helper not found: '$_agyPsPrimitivesPath'."
     }
-    if ($Argument -notmatch '[\s"]') {
-        return $Argument
-    }
-
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $backslashCount = 0
-
-    foreach ($ch in $Argument.ToCharArray()) {
-        if ($ch -eq '\') {
-            $backslashCount++
-        }
-        elseif ($ch -eq '"') {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount * 2)
-                $backslashCount = 0
-            }
-            [void]$sb.Append('\"')
-        }
-        else {
-            if ($backslashCount -gt 0) {
-                [void]$sb.Append('\', $backslashCount)
-                $backslashCount = 0
-            }
-            [void]$sb.Append($ch)
-        }
-    }
-
-    if ($backslashCount -gt 0) {
-        [void]$sb.Append('\', $backslashCount * 2)
-    }
-    [void]$sb.Append('"')
-    return $sb.ToString()
-}
-
-function Join-NativeCommandArgs {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyCollection()]
-        [AllowNull()]
-        [string[]]$Arguments = @()
-    )
-
-    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
-        return ''
-    }
-    $quoted = New-Object System.Collections.Generic.List[string]
-    foreach ($arg in $Arguments) {
-        $safeArg = if ($null -eq $arg) { '' } else { [string]$arg }
-        $quoted.Add((Format-NativeCommandArgument -Argument $safeArg))
-    }
-    return ($quoted.ToArray() -join ' ')
+    . $_agyPsPrimitivesPath
+    Remove-Variable -Name _agyPsPrimitivesPath -ErrorAction SilentlyContinue
 }
 
 function Resolve-AgyNodeCommand {

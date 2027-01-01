@@ -13,18 +13,18 @@ Measured directly from repository source, test, and documentation files via Upda
 
 | Category | Files | SLoC (with comments) | SLoC (without comments) | Lines | Words |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Implementation | 42 | 15694 | 15536 | — | — |
-| Tests | 14 | 8374 | 8082 | — | — |
-| Documentation | 4 | — | — | 254 | 6280 |
+| Implementation | 52 | 17706 | 17503 | — | — |
+| Tests | 14 | 8769 | 8447 | — | — |
+| Documentation | 4 | — | — | 262 | 6768 |
 
 ## Per-Feature Breakdown
 
 | Feature / Module | Implementation Files | Implementation SLoC (with comments) | Tests Files | Tests SLoC (with comments) |
 | :--- | ---: | ---: | ---: | ---: |
-| PowerShell Core, SafeDelete & Release Packaging | 5 | 1844 | 1 | 1061 |
-| RAMDisk Scratch & VM Memory Warm-Up | 2 | 1772 | 2 | 1779 |
-| Node.js Sidecar Bootstrap, IPC & Atomic I/O | 6 | 2800 | 1 | 2254 |
-| Browser UI Toolkit & Theme Tokens | 4 | 352 | 1 | 731 |
-| Python Common Package | 2 | 189 | 1 | 413 |
-| Shared Test Runner, Browser Harness, SLoC & Gates | 17 | 7886 | 8 | 2136 |
-| Lint Configs & Reusable CI/Release Workflows | 6 | 851 | 0 | 0 |
+| PowerShell Core, SafeDelete & Release Packaging | 6 | 2477 | 1 | 1193 |
+| RAMDisk Scratch & VM Memory Warm-Up | 2 | 1722 | 2 | 1761 |
+| Node.js Sidecar Bootstrap, IPC & Atomic I/O | 6 | 2811 | 1 | 2595 |
+| Browser UI Toolkit & Theme Tokens | 6 | 1011 | 1 | 731 |
+| Python Common Package | 2 | 173 | 1 | 355 |
+| Shared Test Runner, Browser Harness, SLoC & Gates | 22 | 8765 | 8 | 2134 |
+| Lint Configs & Reusable CI/Release Workflows | 8 | 747 | 0 | 0 |

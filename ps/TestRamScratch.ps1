@@ -18,32 +18,27 @@ if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) 
     . $script:ProcessLivenessPath
 }
 
+$script:PsPrimitivesPath = Join-Path $PSScriptRoot 'PsPrimitives.ps1'
+if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:PsPrimitivesPath)) {
+    . $script:PsPrimitivesPath
+}
+
 $script:VmMemoryWarmupPath = Join-Path $PSScriptRoot 'VmMemoryWarmup.ps1'
 if ((-not (Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup')) -and [System.IO.File]::Exists($script:VmMemoryWarmupPath)) {
     . $script:VmMemoryWarmupPath
 }
 
-function Get-AgyTestJsonPropertyValue {
+function Test-AgyWindowsReservedName {
+    [CmdletBinding()]
     param(
-        [AllowNull()][object]$Object,
-        [Parameter(Mandatory = $true)][string]$Name,
-        [AllowNull()][object]$DefaultValue = $null
+        [AllowNull()][AllowEmptyString()][string]$Name
     )
 
-    if ($null -eq $Object) {
-        return $DefaultValue
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $false
     }
-    if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Name)) {
-            return $Object[$Name]
-        }
-        return $DefaultValue
-    }
-    $prop = $Object.PSObject.Properties[$Name]
-    if ($null -ne $prop) {
-        return $prop.Value
-    }
-    return $DefaultValue
+    $stem = ($Name.Trim().Split('.', 2))[0]
+    return ($stem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$')
 }
 
 function Get-AgyTestSanitizedUserKey {
@@ -60,8 +55,7 @@ function Get-AgyTestSanitizedUserKey {
     if ([string]::IsNullOrWhiteSpace($safeUser) -or ($safeUser -match '^\.+$')) {
         $safeUser = 'user'
     }
-    $userStem = ($safeUser.Split('.', 2))[0]
-    if ($userStem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+    if (Test-AgyWindowsReservedName -Name $safeUser) {
         $safeUser = "u_$safeUser"
     }
 
@@ -142,8 +136,7 @@ function Get-AgyTestSanitizedProjectName {
     if ([string]::IsNullOrWhiteSpace($clean) -or $clean -eq '.' -or $clean -eq '..' -or ($clean -match '^\.+$')) {
         return 'test'
     }
-    $stem = ($clean.Split('.', 2))[0]
-    if ($stem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+    if (Test-AgyWindowsReservedName -Name $clean) {
         return 'test'
     }
     return $clean
@@ -207,8 +200,7 @@ function Resolve-AgyTestSafeRootSubfolder {
         if ($seg -match '[\x00-\x1F<>:"|?*]' -or $seg.EndsWith('.')) {
             throw "Invalid rootSubfolder '$RootSubfolder': invalid Windows characters."
         }
-        $baseName = ($seg.Split('.', 2))[0]
-        if ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+        if (Test-AgyWindowsReservedName -Name $seg) {
             throw "Invalid rootSubfolder '$RootSubfolder': Windows reserved device name '$seg'."
         }
     }
@@ -239,7 +231,7 @@ function Resolve-AgyTestLowSpaceWarnPct {
     )
 
     $fallback = [Math]::Min(20, [Math]::Max(5, $DefaultPct))
-    $rawPct = Get-AgyTestJsonPropertyValue $BuildConfig 'lowSpaceWarnPct' $null
+    $rawPct = Get-AgyPropertyValue $BuildConfig 'lowSpaceWarnPct' $null
     if ($null -ne $rawPct -and ($rawPct -is [ValueType]) -and -not ($rawPct -is [bool]) -and -not ($rawPct -is [char])) {
         try {
             $dblVal = [double]$rawPct
@@ -276,7 +268,7 @@ function Read-AgyTestLowSpaceWarnPctFromConfigFile {
         if ($null -eq $cfg) {
             return $fallback
         }
-        $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+        $bld = Get-AgyPropertyValue $cfg 'build' $null
         return (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $bld -DefaultPct $fallback)
     }
     catch {}
@@ -291,7 +283,7 @@ function Resolve-AgyTestVmWarmupSettings {
     )
 
     $enabled = $true
-    $rawEnabled = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupEnabled' $null
+    $rawEnabled = Get-AgyPropertyValue $BuildConfig 'vmWarmupEnabled' $null
     if ($rawEnabled -is [bool]) {
         $enabled = [bool]$rawEnabled
     }
@@ -299,7 +291,7 @@ function Resolve-AgyTestVmWarmupSettings {
     $defaultMinMB = if ($HasBuildObject) { 512 } else { 256 }
     $minMB = $defaultMinMB
 
-    $rawMin = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupMinMB' $null
+    $rawMin = Get-AgyPropertyValue $BuildConfig 'vmWarmupMinMB' $null
     $parsedMin = $null
     if ($null -ne $rawMin -and ($rawMin -is [ValueType]) -and -not ($rawMin -is [bool]) -and -not ($rawMin -is [char])) {
         try {
@@ -316,25 +308,6 @@ function Resolve-AgyTestVmWarmupSettings {
 
     if ($null -ne $parsedMin) {
         $minMB = [Math]::Min(65536, [Math]::Max(256, $parsedMin))
-    }
-    else {
-        $rawTrigger = Get-AgyTestJsonPropertyValue $BuildConfig 'vmWarmupTriggerMB' $null
-        $parsedTrigger = $null
-        if ($null -ne $rawTrigger -and ($rawTrigger -is [ValueType]) -and -not ($rawTrigger -is [bool]) -and -not ($rawTrigger -is [char])) {
-            try {
-                $dblTrig = [double]$rawTrigger
-                if (-not [double]::IsNaN($dblTrig) -and -not [double]::IsInfinity($dblTrig)) {
-                    $intTrig = [int]$dblTrig
-                    if ([double]$intTrig -eq $dblTrig) {
-                        $parsedTrigger = $intTrig
-                    }
-                }
-            }
-            catch {}
-        }
-        if ($null -ne $parsedTrigger) {
-            $minMB = [Math]::Min(65536, [Math]::Max(256, $parsedTrigger))
-        }
     }
 
     return [pscustomobject]@{
@@ -362,7 +335,7 @@ function Read-AgyTestVmWarmupSettingsFromConfigFile {
         if ($null -eq $cfg) {
             return (Resolve-AgyTestVmWarmupSettings -BuildConfig $null -HasBuildObject:$false)
         }
-        $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+        $bld = Get-AgyPropertyValue $cfg 'build' $null
         $hasBuildObj = ($null -ne $bld) -and (($bld -is [System.Collections.IDictionary]) -or ($bld -is [System.Management.Automation.PSCustomObject]))
         return (Resolve-AgyTestVmWarmupSettings -BuildConfig $bld -HasBuildObject:$hasBuildObj)
     }
@@ -390,21 +363,21 @@ function Resolve-AgyTestActiveRamRootFromConfig {
         return $null
     }
 
-    $schemaVer = Get-AgyTestJsonPropertyValue $cfg 'schemaVersion' $null
+    $schemaVer = Get-AgyPropertyValue $cfg 'schemaVersion' $null
     if ($null -eq $schemaVer -or ([int]$schemaVer -ne 1)) {
         return $null
     }
-    $state = [string](Get-AgyTestJsonPropertyValue $cfg 'state' '')
+    $state = [string](Get-AgyPropertyValue $cfg 'state' '')
     if ($state -ne 'active') {
         return $null
     }
-    $pending = Get-AgyTestJsonPropertyValue $cfg 'pendingJob' $null
+    $pending = Get-AgyPropertyValue $cfg 'pendingJob' $null
     if ($null -ne $pending) {
         return $null
     }
 
-    $vol = Get-AgyTestJsonPropertyValue $cfg 'volume' $null
-    $driveLetter = [string](Get-AgyTestJsonPropertyValue $vol 'driveLetter' '')
+    $vol = Get-AgyPropertyValue $cfg 'volume' $null
+    $driveLetter = [string](Get-AgyPropertyValue $vol 'driveLetter' '')
     if ([string]::IsNullOrWhiteSpace($driveLetter) -or ($driveLetter.Trim() -notmatch '^[A-Za-z]$')) {
         return $null
     }
@@ -413,9 +386,9 @@ function Resolve-AgyTestActiveRamRootFromConfig {
         return $null
     }
 
-    $bld = Get-AgyTestJsonPropertyValue $cfg 'build' $null
+    $bld = Get-AgyPropertyValue $cfg 'build' $null
     $hasBuildObj = ($null -ne $bld) -and (($bld -is [System.Collections.IDictionary]) -or ($bld -is [System.Management.Automation.PSCustomObject]))
-    $rawSub = Get-AgyTestJsonPropertyValue $bld 'rootSubfolder' ''
+    $rawSub = Get-AgyPropertyValue $bld 'rootSubfolder' ''
     if ($null -ne $rawSub -and -not ($rawSub -is [string])) {
         return $null
     }
@@ -459,15 +432,15 @@ function Send-AgyCrbIpcNotify {
         }
 
         $port = 0
-        $portVal = Get-AgyTestJsonPropertyValue $rt 'port' 0
+        $portVal = Get-AgyPropertyValue $rt 'port' 0
         if (-not [int]::TryParse([string]$portVal, [ref]$port) -or $port -lt 1 -or $port -gt 65535) {
             return $false
         }
-        $token = [string](Get-AgyTestJsonPropertyValue $rt 'token' '')
+        $token = [string](Get-AgyPropertyValue $rt 'token' '')
         if ([string]::IsNullOrWhiteSpace($token)) {
             return $false
         }
-        $pidVal = Get-AgyTestJsonPropertyValue $rt 'pid' $null
+        $pidVal = Get-AgyPropertyValue $rt 'pid' $null
         if ($null -ne $pidVal) {
             $rtPid = 0
             if ([int]::TryParse([string]$pidVal, [ref]$rtPid) -and $rtPid -gt 0) {
@@ -521,22 +494,6 @@ function Send-AgyCrbIpcNotify {
     }
 }
 
-function Send-AgyTestIpcNotify {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][string]$DataDir,
-        [Parameter(Mandatory = $true)][string]$Project,
-        [Parameter(Mandatory = $true)][ValidateSet('active', 'idle')][string]$State,
-        [Parameter(Mandatory = $false)][int]$TimeoutMs = 200
-    )
-
-    return (Send-AgyCrbIpcNotify `
-        -DataDir $DataDir `
-        -EventName 'test-lock-change' `
-        -Payload @{ project = $Project; state = $State } `
-        -TimeoutMs $TimeoutMs)
-}
-
 function Test-AgyTestSafeRunDirSegment {
     [CmdletBinding()]
     param(
@@ -558,8 +515,7 @@ function Test-AgyTestSafeRunDirSegment {
     if ($RunDir -match '[\x00-\x1F<>:"|?*]' -or $RunDir.EndsWith('.')) {
         return $false
     }
-    $baseName = ($RunDir.Split('.', 2))[0]
-    if ($baseName -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$') {
+    if (Test-AgyWindowsReservedName -Name $RunDir) {
         return $false
     }
     return $true
@@ -629,9 +585,9 @@ function Get-AgyTestLocksSnapshot {
                 if (-not [string]::IsNullOrWhiteSpace($rawPin)) {
                     $pinObj = $rawPin | ConvertFrom-Json
                     if ($null -ne $pinObj) {
-                        $kindVal = Get-AgyTestJsonPropertyValue $pinObj 'kind' $null
-                        $ukVal = Get-AgyTestJsonPropertyValue $pinObj 'userKey' $null
-                        $rdVal = Get-AgyTestJsonPropertyValue $pinObj 'runDir' $null
+                        $kindVal = Get-AgyPropertyValue $pinObj 'kind' $null
+                        $ukVal = Get-AgyPropertyValue $pinObj 'userKey' $null
+                        $rdVal = Get-AgyPropertyValue $pinObj 'runDir' $null
                         if (($kindVal -is [string]) -and ($kindVal -ceq 'pin') -and
                             ($ukVal -is [string]) -and (-not [string]::IsNullOrWhiteSpace($ukVal)) -and
                             ($rdVal -is [string]) -and (-not [string]::IsNullOrWhiteSpace($rdVal))) {
@@ -647,11 +603,11 @@ function Get-AgyTestLocksSnapshot {
                                     $sha.Dispose()
                                 }
                                 if ($computedHash8 -ceq $fnHash8) {
-                                    $projVal = Get-AgyTestJsonPropertyValue $pinObj 'project' $null
+                                    $projVal = Get-AgyPropertyValue $pinObj 'project' $null
                                     if ($projVal -is [string] -and (-not [string]::IsNullOrWhiteSpace($projVal))) {
                                         $pinProject = $projVal
                                     }
-                                    $paVal = Get-AgyTestJsonPropertyValue $pinObj 'pinnedAt' $null
+                                    $paVal = Get-AgyPropertyValue $pinObj 'pinnedAt' $null
                                     if ($paVal -is [DateTime]) {
                                         $pinPinnedAt = $paVal.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
                                     }
@@ -748,22 +704,22 @@ function Get-AgyTestLocksSnapshot {
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
                 $obj = $raw | ConvertFrom-Json
                 if ($null -ne $obj) {
-                    $pVal = Get-AgyTestJsonPropertyValue $obj 'pid' $null
-                    $ftVal = Get-AgyTestJsonPropertyValue $obj 'startFileTimeUtc' $null
+                    $pVal = Get-AgyPropertyValue $obj 'pid' $null
+                    $ftVal = Get-AgyPropertyValue $obj 'startFileTimeUtc' $null
                     if (($null -ne $pVal) -and (-not [string]::IsNullOrWhiteSpace([string]$ftVal))) {
                         $lockPid = [int]$pVal
                         $lockStartFt = [string]$ftVal
-                        $kVal = Get-AgyTestJsonPropertyValue $obj 'kind' 'test'
+                        $kVal = Get-AgyPropertyValue $obj 'kind' 'test'
                         if (-not [string]::IsNullOrWhiteSpace([string]$kVal)) { $lockKind = [string]$kVal }
-                        $nVal = Get-AgyTestJsonPropertyValue $obj 'nonce' $null
+                        $nVal = Get-AgyPropertyValue $obj 'nonce' $null
                         if (-not [string]::IsNullOrWhiteSpace([string]$nVal)) { $lockNonce = [string]$nVal }
-                        $projVal = Get-AgyTestJsonPropertyValue $obj 'project' $null
+                        $projVal = Get-AgyPropertyValue $obj 'project' $null
                         if (-not [string]::IsNullOrWhiteSpace([string]$projVal)) { $lockProject = [string]$projVal }
-                        $ukVal = Get-AgyTestJsonPropertyValue $obj 'userKey' $null
+                        $ukVal = Get-AgyPropertyValue $obj 'userKey' $null
                         if (-not [string]::IsNullOrWhiteSpace([string]$ukVal)) { $lockUserKey = [string]$ukVal }
-                        $rdVal = Get-AgyTestJsonPropertyValue $obj 'runDir' $null
+                        $rdVal = Get-AgyPropertyValue $obj 'runDir' $null
                         if (-not [string]::IsNullOrWhiteSpace([string]$rdVal)) { $lockRunDir = [string]$rdVal }
-                        $lockStartedAt = Get-AgyTestJsonPropertyValue $obj 'startedAt' $null
+                        $lockStartedAt = Get-AgyPropertyValue $obj 'startedAt' $null
                         $parsedOk = $true
                     }
                 }
@@ -774,6 +730,7 @@ function Get-AgyTestLocksSnapshot {
         }
 
         if (-not $parsedOk) {
+            # SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of CRB/sidecars/manager/locks.mjs:NEW_LOCK_NAME_RE, ESPRS/tools/_serial_monitor/{daemon,ramdisk}.py, and ESPRS/sidecars/monitor/brokerIpc.mjs:RAM_LOCK_FILE_RE. Keep both implementations in sync.
             if ($file.Name -match '^(\d+)-(\d+)-(build|shell|test)-([0-9a-f]{8})\.json$') {
                 try {
                     $lockPid = [int]$Matches[1]
@@ -787,21 +744,11 @@ function Get-AgyTestLocksSnapshot {
                     continue
                 }
             }
-            elseif ($file.Name -match '^(\d+)-(\d+)\.json$') {
-                try {
-                    $lockPid = [int]$Matches[1]
-                    $lockStartFt = [string]$Matches[2]
-                    $lockRunDir = $null
-                }
-                catch {
-                    $hasUnresolvedTestLocks = $true
-                    continue
-                }
-            }
             else {
                 $hasUnresolvedTestLocks = $true
                 continue
             }
+            # END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
         }
 
         # Fail closed on invalid/corrupt pid or non-numeric startFileTimeUtc: never auto-prune
@@ -991,6 +938,7 @@ function New-AgyTestRunLockAndDir {
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
     $runDirName = "$safeProject-$stamp-$nonce6"
     $runDir = Join-Path $Target.UserTestsDir $runDirName
+    # SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]: Mirror of CRB/sidecars/manager/locks.mjs:NEW_LOCK_NAME_RE, ESPRS/tools/_serial_monitor/{daemon,ramdisk}.py, and ESPRS/sidecars/monitor/brokerIpc.mjs:RAM_LOCK_FILE_RE. Keep both implementations in sync.
     $lockPath = Join-Path $Target.LocksDir "$PID-$startFt-test-$nonce8.json"
 
     $lockPayload = ([ordered]@{
@@ -1003,6 +951,7 @@ function New-AgyTestRunLockAndDir {
         runDir           = $runDirName
         startedAt        = [DateTime]::UtcNow.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
     }) | ConvertTo-Json -Depth 4
+    # END SYNC-INVARIANT [SYNC-CRB-ESPRS-LOCKS]
 
     Write-FileAtomicUtf8 -Path $lockPath -Content ($lockPayload + "`n")
 
@@ -1172,7 +1121,7 @@ function Enter-TestRamScratch {
         $runDir = $alloc.RunDir
         $lockPath = $alloc.LockPath
 
-        [void](Send-AgyTestIpcNotify -DataDir $target.CrbDataDir -Project $alloc.SafeProject -State 'active')
+        [void](Send-AgyCrbIpcNotify -DataDir $target.CrbDataDir -EventName 'test-lock-change' -Payload @{ project = $alloc.SafeProject; state = 'active' })
 
         $savedEnv = @{
             TEMP                        = [System.Environment]::GetEnvironmentVariable('TEMP', 'Process')
@@ -1240,13 +1189,13 @@ function Exit-TestRamScratch {
     if ($null -eq $Handle) {
         return
     }
-    $isReentrant = [bool](Get-AgyTestJsonPropertyValue $Handle 'Reentrant' $false)
-    $isActive = [bool](Get-AgyTestJsonPropertyValue $Handle 'Active' $false)
+    $isReentrant = [bool](Get-AgyPropertyValue $Handle 'Reentrant' $false)
+    $isActive = [bool](Get-AgyPropertyValue $Handle 'Active' $false)
     if ($isReentrant -or (-not $isActive)) {
         return
     }
 
-    $savedEnv = Get-AgyTestJsonPropertyValue $Handle 'SavedEnv' $null
+    $savedEnv = Get-AgyPropertyValue $Handle 'SavedEnv' $null
     if ($savedEnv -is [System.Collections.IDictionary]) {
         foreach ($key in $savedEnv.Keys) {
             $prev = $savedEnv[$key]
@@ -1259,10 +1208,10 @@ function Exit-TestRamScratch {
         }
     }
 
-    $runDir = [string](Get-AgyTestJsonPropertyValue $Handle 'RunDir' '')
-    $lockPath = [string](Get-AgyTestJsonPropertyValue $Handle 'LockPath' '')
-    $crbDataDir = [string](Get-AgyTestJsonPropertyValue $Handle 'CrbDataDir' '')
-    $project = [string](Get-AgyTestJsonPropertyValue $Handle 'Project' 'test')
+    $runDir = [string](Get-AgyPropertyValue $Handle 'RunDir' '')
+    $lockPath = [string](Get-AgyPropertyValue $Handle 'LockPath' '')
+    $crbDataDir = [string](Get-AgyPropertyValue $Handle 'CrbDataDir' '')
+    $project = [string](Get-AgyPropertyValue $Handle 'Project' 'test')
     $effAlwaysClean = [bool]$AlwaysClean -or ([System.Environment]::GetEnvironmentVariable('AGY_TEST_ALWAYS_CLEAN', 'Process') -eq '1')
 
     if ($Failed -and (-not $effAlwaysClean)) {
@@ -1367,6 +1316,6 @@ function Exit-TestRamScratch {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($crbDataDir)) {
-        [void](Send-AgyTestIpcNotify -DataDir $crbDataDir -Project $project -State 'idle')
+        [void](Send-AgyCrbIpcNotify -DataDir $crbDataDir -EventName 'test-lock-change' -Payload @{ project = $project; state = 'idle' })
     }
 }

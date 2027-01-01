@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import io
 import json
 import os
@@ -25,11 +24,9 @@ from antigravity_common import (  # noqa: E402
     read_crb_ram_root,
     resolve_crb_data_dir,
     resolve_own_sidecar_data_dir,
-    sanitize_crb_user_key,
     validate_root_subfolder,
 )
 from test_order import (  # noqa: E402
-    configure_unittest_order,
     order_test_suite,
     resolve_test_order,
 )
@@ -124,22 +121,6 @@ class TestDataDirParity(unittest.TestCase):
         for bad in invalid_cases:
             with self.assertRaises(ValueError, msg=f"Expected failure for {bad!r}"):
                 validate_root_subfolder(bad)
-
-    def test_sanitize_crb_user_key_parity(self) -> None:
-        self.assertEqual(
-            sanitize_crb_user_key("Adam", "S-1-5-21-123-456-1001"),
-            "adam_1001",
-        )
-        self.assertEqual(
-            sanitize_crb_user_key("CONTOSO\\John.Doe", "S-1-5-21-1-2-500"),
-            "contoso_john.doe_500",
-        )
-        self.assertEqual(
-            sanitize_crb_user_key("CON", "S-1-5-21-1-1002"),
-            "u_con_1002",
-        )
-        self.assertEqual(sanitize_crb_user_key("", ""), "user_0")
-        self.assertEqual(sanitize_crb_user_key("...", "invalid"), "user_0")
 
     def test_read_crb_ram_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -273,53 +254,6 @@ class TestOrderHelpers(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_env!r}"):
                 resolve_test_order(env=bad_env)
 
-    def test_configure_unittest_order_strict_weak_order(self) -> None:
-        names = [f"test_{i:02d}" for i in range(15)]
-
-        loader_canon = unittest.TestLoader()
-        configure_unittest_order(loader_canon, salt="s", mode="canonical", seed=1)
-        self.assertEqual(
-            sorted(reversed(names), key=functools.cmp_to_key(loader_canon.sortTestMethodsUsing)),
-            names,
-        )
-
-        loader_rev = unittest.TestLoader()
-        configure_unittest_order(loader_rev, salt="s", mode="reverse", seed=1)
-        self.assertEqual(
-            sorted(names, key=functools.cmp_to_key(loader_rev.sortTestMethodsUsing)),
-            list(reversed(names)),
-        )
-
-        seen_orders: list[list[str]] = []
-        for seed in (1, 42, 1847291042):
-            loader = unittest.TestLoader()
-            configure_unittest_order(loader, salt="weak_order_probe", mode="shuffle", seed=seed)
-            cmp_fn = loader.sortTestMethodsUsing
-
-            # Irreflexivity & antisymmetry
-            for a in names:
-                self.assertEqual(cmp_fn(a, a), 0)
-                for b in names:
-                    self.assertEqual(cmp_fn(a, b), -cmp_fn(b, a))
-
-            # Transitivity
-            for a in names[:8]:
-                for b in names[:8]:
-                    if cmp_fn(a, b) < 0:
-                        for c in names[:8]:
-                            if cmp_fn(b, c) < 0:
-                                self.assertLess(cmp_fn(a, c), 0)
-
-            key_fn = functools.cmp_to_key(cmp_fn)
-            s_fwd = sorted(names, key=key_fn)
-            s_rev = sorted(reversed(names), key=key_fn)
-            s_rot = sorted(names[5:] + names[:5], key=key_fn)
-            self.assertEqual(s_fwd, s_rev)
-            self.assertEqual(s_fwd, s_rot)
-            seen_orders.append(s_fwd)
-
-        self.assertEqual(len({tuple(o) for o in seen_orders}), 3)
-
     def test_order_test_suite_class_and_method_determinism(self) -> None:
         class _AlphaCase(unittest.TestCase):
             def test_a1(self) -> None:
@@ -356,7 +290,6 @@ class TestOrderHelpers(unittest.TestCase):
 
         def _build_suite(mode: str, seed: int, salt: str = "suite_salt") -> list[str]:
             loader = unittest.TestLoader()
-            configure_unittest_order(loader, salt=salt, mode=mode, seed=seed)
             raw = unittest.TestSuite(
                 [
                     loader.loadTestsFromTestCase(_AlphaCase),

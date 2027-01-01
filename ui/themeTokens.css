@@ -1,5 +1,5 @@
 /*
- * Shared Antigravity Side Pane Theme Tokens.
+ * Shared Antigravity Side Pane Theme Tokens & Base Reset.
  * Automatically prepended into GET /styles.css by registerClassicUiRoutes().
  */
 :root {
@@ -14,9 +14,14 @@
   --agy-card-border: var(--card-border, rgba(0, 0, 0, 0.11));
   --agy-primary: var(--primary, #007acc);
   --agy-primary-fg: var(--primary-foreground, #ffffff);
+  --agy-primary-solid: color-mix(in srgb, var(--agy-primary) 80%, #000000);
   --agy-error: var(--error, #cb3d3d);
   --agy-success: #1f8b4c;
   --agy-warning: #b46d0a;
+  --agy-warn-solid: color-mix(in srgb, var(--agy-warning) 74%, #000000);
+  --agy-warn-solid-fg: #ffffff;
+  --agy-danger-solid: color-mix(in srgb, var(--agy-error) 72%, #000000);
+  --agy-danger-solid-fg: #ffffff;
   --agy-info: #0277bd;
 
   --agy-hover: color-mix(in srgb, var(--agy-fg) 6%, transparent);
@@ -37,10 +42,87 @@
   --agy-error: var(--error, #f87171);
   --agy-success: #4ade80;
   --agy-warning: #fbbf24;
+  --agy-warn-solid-fg: #111827;
   --agy-info: #38bdf8;
   --agy-hover: color-mix(in srgb, var(--agy-fg) 8%, transparent);
   --agy-field: color-mix(in srgb, var(--agy-fg) 7%, transparent);
   --agy-badge-bg: color-mix(in srgb, var(--agy-fg) 10%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--agy-bg);
+  color: var(--agy-fg);
+  font-family: var(--agy-font);
+  font-size: 12.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--agy-ring);
+  outline-offset: 1px;
+}
+
+code, pre, .mono {
+  font-family: var(--agy-mono);
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.header-logo {
+  flex-shrink: 0;
+  border-radius: var(--r-sm);
+}
+
+.title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.title-version {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--agy-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hidden {

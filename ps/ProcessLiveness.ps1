@@ -142,17 +142,3 @@ function Get-AgyProcessLiveness {
 
     return [AgyNativeProc]::QueryProcess($ProcessId)
 }
-
-function Get-AgyProcessStartFileTimeUtc {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [int]$ProcessId
-    )
-
-    $info = Get-AgyProcessLiveness -ProcessId $ProcessId
-    if ($info.Alive -and (-not $info.Unverified) -and (-not [string]::IsNullOrWhiteSpace($info.StartFileTimeUtc))) {
-        return [string]$info.StartFileTimeUtc
-    }
-    return $null
-}

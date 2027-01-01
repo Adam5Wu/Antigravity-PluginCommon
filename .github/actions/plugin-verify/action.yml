@@ -1,0 +1,189 @@
+name: Verify Plugin
+
+description: Setup toolchains, optionally check SLoC.md, lint, check docs hygiene, run WinPS 5.1 -CiOnly suite, and upload browser artifacts.
+
+inputs:
+  plugin_id:
+    description: Plugin identifier for manifest parity and artifact naming
+    required: true
+  has_python:
+    description: Whether to setup Python and run Ruff checks ('true' or 'false')
+    required: false
+    default: 'false'
+  python_paths:
+    description: Space or comma-separated Python paths to lint
+    required: false
+    default: ''
+  test_runner:
+    description: Path to repository test runner script
+    required: false
+    default: 'tests/Run-ProgrammaticChecks.ps1'
+  eslint_targets:
+    description: Space or comma-separated ESLint targets
+    required: false
+    default: '.'
+  extra_runner_args:
+    description: Extra arguments passed to test_runner
+    required: false
+    default: ''
+  extra_forbidden_doc_tokens:
+    description: Extra forbidden tokens checked in Markdown docs
+    required: false
+    default: ''
+  check_sloc:
+    description: Verify SLoC.md freshness before lint and tests ('true' or 'false')
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: '24'
+
+    - name: Setup Python
+      if: ${{ inputs.has_python == 'true' }}
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+
+    - name: Verify SLoC.md freshness
+      if: ${{ inputs.check_sloc == 'true' }}
+      shell: powershell
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $hasSlocMd = Test-Path -LiteralPath 'SLoC.md' -PathType Leaf
+        $hasSlocCfg = Test-Path -LiteralPath 'sloc.config.json' -PathType Leaf
+        if ($hasSlocMd -or $hasSlocCfg) {
+          if (-not $hasSlocCfg) {
+            throw "Repository contains 'SLoC.md' without 'sloc.config.json'. Add root sloc.config.json before cutting a release."
+          }
+          if (-not (Test-Path -LiteralPath 'shared\test\Update-RepoSlocDoc.ps1' -PathType Leaf)) {
+            throw "Missing 'shared\test\Update-RepoSlocDoc.ps1'."
+          }
+          $global:LASTEXITCODE = 0
+          & 'shared\test\Update-RepoSlocDoc.ps1' -RepoRoot '.' -Check
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+
+    - name: Run lint checks
+      shell: powershell
+      env:
+        INPUT_ESLINT_TARGETS: ${{ inputs.eslint_targets }}
+        INPUT_HAS_PYTHON: ${{ inputs.has_python }}
+        INPUT_PYTHON_PATHS: ${{ inputs.python_paths }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $eslintTargets = @(("$env:INPUT_ESLINT_TARGETS").Split(@(' ', ','), [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($eslintTargets.Count -eq 0) { $eslintTargets = @('.') }
+        $hasPython = ($env:INPUT_HAS_PYTHON -eq 'true')
+        $pyTargets = @(("$env:INPUT_PYTHON_PATHS").Split(@(' ', ','), [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($pyTargets.Count -eq 0) { $pyTargets = @('tools', 'tests') }
+
+        if (-not (Test-Path -LiteralPath 'shared\test\Invoke-PluginLint.ps1' -PathType Leaf)) {
+          throw "Missing 'shared\test\Invoke-PluginLint.ps1'."
+        }
+        $lintArgs = @{
+          RepoRoot            = '.'
+          EslintTargets       = $eslintTargets
+          InstallMissingTools = $true
+        }
+        if ($hasPython) {
+          $lintArgs.HasPython = $true
+          $lintArgs.PythonPaths = $pyTargets
+        }
+        $global:LASTEXITCODE = 0
+        & 'shared\test\Invoke-PluginLint.ps1' @lintArgs
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Docs hygiene check
+      shell: powershell
+      env:
+        INPUT_PLUGIN_ID: ${{ inputs.plugin_id }}
+        INPUT_EXTRA_FORBIDDEN_DOC_TOKENS: ${{ inputs.extra_forbidden_doc_tokens }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Test-Path -LiteralPath 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1' -PathType Leaf)) {
+          throw "Missing 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1'."
+        }
+        $docsArgs = @{
+          RepoRoot         = '.'
+          ExpectedPluginId = "$env:INPUT_PLUGIN_ID"
+          SkipNodeCheck    = $true
+          SkipPythonCheck  = $true
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_EXTRA_FORBIDDEN_DOC_TOKENS)) {
+          $docsArgs.ExtraForbiddenDocTokens = @("$env:INPUT_EXTRA_FORBIDDEN_DOC_TOKENS")
+        }
+        $global:LASTEXITCODE = 0
+        & 'shared\test\Invoke-RepoEncodingAndDocsCheck.ps1' @docsArgs
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Run programmatic checks (WinPS 5.1 -CiOnly)
+      shell: powershell
+      env:
+        AGY_BROWSER_ARTIFACT_DIR: ${{ runner.temp }}\browser-ui-artifacts
+        INPUT_PLUGIN_ID: ${{ inputs.plugin_id }}
+        INPUT_TEST_RUNNER: ${{ inputs.test_runner }}
+        INPUT_EXTRA_RUNNER_ARGS: ${{ inputs.extra_runner_args }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $pluginId = "$env:INPUT_PLUGIN_ID"
+        $runner = "$env:INPUT_TEST_RUNNER"
+        $extra = @(("$env:INPUT_EXTRA_RUNNER_ARGS").Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        $defaultReport = Join-Path $env:RUNNER_TEMP 'ci-report.json'
+        $hasJsonReport = $false
+        $reportPath = $defaultReport
+        for ($i = 0; $i -lt $extra.Count; $i++) {
+          $tok = $extra[$i]
+          if ($tok -imatch '^-JsonReport$') {
+            $hasJsonReport = $true
+            if (($i + 1) -lt $extra.Count -and (-not $extra[$i + 1].StartsWith('-'))) {
+              $reportPath = $extra[$i + 1]
+            }
+            break
+          }
+          elseif ($tok -imatch '^-JsonReport:(.+)$') {
+            $hasJsonReport = $true
+            $reportPath = $Matches[1].Trim('"', "'")
+            break
+          }
+        }
+        if (-not $hasJsonReport) {
+          $extra += @('-JsonReport', $defaultReport)
+        }
+        $global:LASTEXITCODE = 0
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -CiOnly @extra
+        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY) -and [System.IO.File]::Exists($reportPath)) {
+          try {
+            $rep = ([System.IO.File]::ReadAllText($reportPath)) | ConvertFrom-Json
+            $modeProp = $rep.PSObject.Properties['orderMode']
+            $seedProp = $rep.PSObject.Properties['orderSeed']
+            $modeVal = if ($null -ne $modeProp) { [string]$modeProp.Value } else { '' }
+            $seedVal = if ($null -ne $seedProp -and $null -ne $seedProp.Value) { [string]$seedProp.Value } else { '' }
+            if (-not [string]::IsNullOrWhiteSpace($modeVal) -and -not [string]::IsNullOrWhiteSpace($seedVal)) {
+              $summaryLines = @(
+                "### Test Order Replay ($pluginId)",
+                "- Mode: ``$modeVal`` | Seed: ``$seedVal``",
+                "- Replay: ``powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -Order $modeVal -OrderSeed $seedVal``",
+                ""
+              )
+              [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, ($summaryLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+            }
+          }
+          catch {
+            Write-Host "Notice: unable to parse CI report '$reportPath' for step summary: $($_.Exception.Message)"
+          }
+        }
+        if ($exitCode -ne 0) { exit $exitCode }
+
+    - name: Upload browser UI failure artifacts
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: browser-ui-failure-${{ inputs.plugin_id }}
+        path: ${{ runner.temp }}\browser-ui-artifacts
+        if-no-files-found: ignore

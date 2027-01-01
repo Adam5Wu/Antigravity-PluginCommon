@@ -14,9 +14,11 @@ const HTML_ESCAPE_MAP = Object.freeze({
   "'": '&#39;',
 });
 
+// SYNC-INVARIANT [SYNC-HTML-ESC]: Mirror of ZWAppsScanner/sidecars/scanner/ui/render.js:esc. Keep both implementations in sync.
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
 }
+// END SYNC-INVARIANT [SYNC-HTML-ESC]
 
 function readSemverFromManifest(filePath, prefix = 'v') {
   try {
@@ -347,6 +349,7 @@ export function registerClassicUiRoutes(
   }
 
   const themeTokensPath = sharedUiDir ? path.join(sharedUiDir, 'themeTokens.css') : null;
+  const componentsCssPath = sharedUiDir ? path.join(sharedUiDir, 'components.css') : null;
   const bundleServer = createClassicUiBundleServer({
     entryPath: path.join(webRoot, 'app.js'),
     allowedRoots: sharedUiDir ? [webRoot, sharedUiDir] : [webRoot],
@@ -363,13 +366,17 @@ export function registerClassicUiRoutes(
     } catch {
       return bootAssetVersion;
     }
-    if (filename === 'styles.css' && themeTokensPath) {
-      try {
-        const tokensMtime = Math.trunc(fs.statSync(themeTokensPath).mtimeMs).toString(36);
-        return `${primaryVer}-${tokensMtime}`;
-      } catch {
-        return primaryVer;
+    if (filename === 'styles.css' && sharedUiDir) {
+      const parts = [primaryVer];
+      for (const sharedCssPath of [themeTokensPath, componentsCssPath]) {
+        if (!sharedCssPath) continue;
+        try {
+          parts.push(Math.trunc(fs.statSync(sharedCssPath).mtimeMs).toString(36));
+        } catch {
+          // Omit missing shared CSS files cleanly
+        }
       }
+      return parts.join('-');
     }
     return primaryVer;
   }
@@ -409,7 +416,11 @@ export function registerClassicUiRoutes(
       let css = pluginCss;
       if (themeTokensPath && fs.existsSync(themeTokensPath)) {
         const tokensCss = fs.readFileSync(themeTokensPath, 'utf8');
-        css = tokensCss.endsWith('\n') ? `${tokensCss}${pluginCss}` : `${tokensCss}\n${pluginCss}`;
+        css = tokensCss.endsWith('\n') ? `${tokensCss}${css}` : `${tokensCss}\n${css}`;
+      }
+      if (componentsCssPath && fs.existsSync(componentsCssPath)) {
+        const componentsCss = fs.readFileSync(componentsCssPath, 'utf8');
+        css = css.endsWith('\n') ? `${css}${componentsCss}` : `${css}\n${componentsCss}`;
       }
       return new ResponseCtor(css, {
         contentType: 'text/css; charset=utf-8',

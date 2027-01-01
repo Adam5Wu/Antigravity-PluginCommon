@@ -11,8 +11,6 @@ from pathlib import Path
 _WIN_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNORECASE)
 _RESERVED_RAMROOT_DIRS_RE = re.compile(r"^(builds|cache|temp|plugins|tests)$", re.IGNORECASE)
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]$")
-_USER_UNSAFE_RE = re.compile(r"[^a-z0-9._-]+")
-_SID_RID_RE = re.compile(r"-(\d+)$")
 _INVALID_WIN_CHARS_RE = re.compile(r'[\x00-\x1f<>:"|?*]')
 
 
@@ -122,21 +120,6 @@ def validate_root_subfolder(raw: str | None) -> str:
             )
 
     return "\\".join(segments)
-
-
-def sanitize_crb_user_key(username: str | None = None, user_sid: str = "") -> str:
-    """Compute the canonical per-user CRB RAMDisk scratch/temp folder key (`<user>_<rid>`)."""
-    raw_user = "" if username is None else str(username).strip().lower()
-    safe_user = _USER_UNSAFE_RE.sub("_", raw_user).strip("._")
-    if not safe_user or all(ch == "." for ch in safe_user):
-        safe_user = "user"
-    if is_windows_reserved_name(safe_user):
-        safe_user = f"u_{safe_user}"
-
-    sid_str = "" if user_sid is None else str(user_sid).strip()
-    sid_match = _SID_RID_RE.search(sid_str)
-    rid = sid_match.group(1) if sid_match else "0"
-    return f"{safe_user}_{rid}"
 
 
 def read_crb_ram_root(

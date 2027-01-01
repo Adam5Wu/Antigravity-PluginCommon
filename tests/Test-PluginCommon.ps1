@@ -11,6 +11,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $repoRoot 'ps\PsPrimitives.ps1')
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
 . (Join-Path $repoRoot 'ps\FileAtomic.ps1')
 . (Join-Path $repoRoot 'ps\ProcessLiveness.ps1')
@@ -221,6 +222,7 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\FileAtomic.ps1'), '# atomic', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\ProcessLiveness.ps1'), '# liveness', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\Mirror-PluginFiles.ps1'), '# mirror', $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\PsPrimitives.ps1'), '# primitives', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\ps\TestRamScratch.ps1'), '# scratch', $utf8Bom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\dataDir.mjs'), 'export const x = 1;', $utf8NoBom)
         [System.IO.File]::WriteAllText((Join-Path $mockRepo 'shared\js\classicUiBundle.mjs'), 'export function buildClassicUiBundle() {}', $utf8NoBom)
@@ -257,6 +259,7 @@ try {
             Assert-True ($names -contains 'shared/ps/FileAtomic.ps1') 'shared FileAtomic.ps1 included unconditionally'
             Assert-True ($names -contains 'shared/ps/ProcessLiveness.ps1') 'shared ProcessLiveness.ps1 included unconditionally'
             Assert-True ($names -contains 'shared/ps/Mirror-PluginFiles.ps1') 'shared runtime PS included'
+            Assert-True ($names -contains 'shared/ps/PsPrimitives.ps1') 'shared PsPrimitives.ps1 included unconditionally'
             Assert-True ($names -contains 'shared/js/dataDir.mjs') 'shared runtime JS included'
             Assert-True ($names -contains 'shared/js/classicUiBundle.mjs') 'shared classicUiBundle.mjs runtime JS included'
             Assert-True ($names -contains 'shared/ui/twoClickArm.js') 'shared runtime UI included'
@@ -1026,7 +1029,7 @@ try {
         Assert-Equal (@(Get-ChildItem -LiteralPath $faDir -Filter '*.tmp.*')).Count 0 'Failed atomic write cleans up temp files'
     }
 
-    Register-TestCase 'ProcessLiveness: Get-AgyProcessLiveness & Get-AgyProcessStartFileTimeUtc handling' {
+    Register-TestCase 'ProcessLiveness: Get-AgyProcessLiveness handling' {
         # 1. Live process ($PID)
         $self = Get-AgyProcessLiveness -ProcessId ([int]$PID)
         Assert-True $self.Exists 'Current process exists'
@@ -1034,7 +1037,6 @@ try {
         Assert-True (-not $self.Unverified) 'Current process is verified'
         Assert-Equal $self.Win32Error 0 'Current process Win32Error is 0'
         Assert-True ($self.StartFileTimeUtc -match '^\d+$') 'Current process has numeric StartFileTimeUtc'
-        Assert-Equal (Get-AgyProcessStartFileTimeUtc -ProcessId ([int]$PID)) $self.StartFileTimeUtc 'Get-AgyProcessStartFileTimeUtc matches'
 
         # 2. Invalid & exited process -> dead
         $badPid = Get-AgyProcessLiveness -ProcessId 0
@@ -1049,7 +1051,6 @@ try {
         $dead = Get-AgyProcessLiveness -ProcessId $deadPid
         Assert-True (-not $dead.Exists) 'Exited process does not exist'
         Assert-True (-not $dead.Alive) 'Exited process is not alive'
-        Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId $deadPid)) 'Dead PID start time is null'
 
         # 3. Protected System PID (4) fails closed with ERROR_ACCESS_DENIED (5) when non-elevated
         $sysInfo = Get-AgyProcessLiveness -ProcessId 4
@@ -1057,26 +1058,6 @@ try {
         if ($sysInfo.Win32Error -eq 5) {
             Assert-True $sysInfo.Unverified 'Access denied (5) marks Unverified'
             Assert-True ($null -eq $sysInfo.StartFileTimeUtc) 'Access denied (5) returns null StartFileTimeUtc'
-            Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId 4)) 'Get-AgyProcessStartFileTimeUtc returns null on access denied'
-        }
-
-        # 4. Unverified (ft == 0 or access denied) returns $null from Get-AgyProcessStartFileTimeUtc
-        $origLiveness = ${function:Get-AgyProcessLiveness}
-        try {
-            Set-Item -Path 'Function:\Get-AgyProcessLiveness' -Value {
-                param([int]$ProcessId)
-                return [pscustomobject]@{
-                    Exists           = $true
-                    Alive            = $true
-                    Unverified       = $true
-                    StartFileTimeUtc = $null
-                    Win32Error       = 0
-                }
-            }
-            Assert-True ($null -eq (Get-AgyProcessStartFileTimeUtc -ProcessId 1234)) 'ft == 0 Unverified returns null start time'
-        }
-        finally {
-            Set-Item -Path 'Function:\Get-AgyProcessLiveness' -Value $origLiveness
         }
     }
 
@@ -1159,6 +1140,171 @@ try {
         finally {
             $psAssert.Dispose()
         }
+    }
+
+    Register-TestCase 'PsPrimitives: Format-NativeCommandArgument, positional Join-NativeCommandArgs, Get-AgyPropertyValue & Get-AgySha256Hex' {
+        Assert-Equal (Format-NativeCommandArgument '') '""' 'Empty string quotes to ""'
+        Assert-Equal (Format-NativeCommandArgument 'plain') 'plain' 'Simple token unquoted'
+        Assert-Equal (Format-NativeCommandArgument 'a b') '"a b"' 'Spaces quoted'
+        Assert-Equal (Format-NativeCommandArgument 'C:\dir with space\') '"C:\dir with space\\"' 'Trailing backslash doubled inside quotes'
+        Assert-Equal (Format-NativeCommandArgument 'foo\"bar') '"foo\\\"bar"' 'Backslash before quote escaped'
+
+        # Positional binding compatibility + empty/null collections
+        Assert-Equal (Join-NativeCommandArgs @('arg1', 'two words', '', $null)) 'arg1 "two words" "" ""' 'Positional Join-NativeCommandArgs quotes items'
+        Assert-Equal (Join-NativeCommandArgs @()) '' 'Empty array returns empty string'
+        Assert-Equal (Join-NativeCommandArgs $null) '' 'Null array returns empty string'
+
+        # Get-AgyPropertyValue: case-insensitive IDictionary/PSObject, null-as-missing, -TrimString
+        $ht = @{ MixedCase = '  hello  '; NullKey = $null; BlankKey = '   ' }
+        Assert-Equal (Get-AgyPropertyValue $ht 'mixedcase' 'def') '  hello  ' 'Case-insensitive hashtable lookup without trim'
+        Assert-Equal (Get-AgyPropertyValue $ht 'mixedcase' 'def' -TrimString) 'hello' '-TrimString trims whitespace'
+        Assert-Equal (Get-AgyPropertyValue $ht 'nullkey' 'def') 'def' 'Stored null treated as missing'
+        Assert-Equal (Get-AgyPropertyValue $ht 'blankkey' 'def' -TrimString) 'def' 'Whitespace-only string returns Default with -TrimString'
+        Assert-Equal (Get-AgyPropertyValue $null 'anything' 'fallback') 'fallback' 'Null object returns Default'
+        $pso = [pscustomobject]@{ Alpha = '  val '; EmptyProp = $null }
+        Assert-Equal (Get-AgyPropertyValue $pso 'alpha' 'd' -TrimString) 'val' 'Case-insensitive PSObject lookup with -TrimString'
+        Assert-Equal (Get-AgyPropertyValue $pso 'emptyprop' 'd') 'd' 'PSObject stored null returns Default'
+
+        # Get-AgySha256Hex: lowercase default, -UpperCase, -HexLength, AllowEmptyString/AllowEmptyCollection, -FilePath
+        $emptyShaLower = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        Assert-Equal (Get-AgySha256Hex -Text '') $emptyShaLower 'Empty string hashes to lowercase SHA-256 by default'
+        Assert-Equal (Get-AgySha256Hex -Text '' -UpperCase) $emptyShaLower.ToUpperInvariant() '-UpperCase returns uppercase hex'
+        Assert-Equal (Get-AgySha256Hex -Text 'abc' -HexLength 8) 'ba7816bf' '8-char lowercase prefix'
+        Assert-Equal (Get-AgySha256Hex -Text 'abc' -HexLength 8 -UpperCase) 'BA7816BF' '8-char uppercase prefix'
+        Assert-Equal (Get-AgySha256Hex -Bytes ([byte[]]@())) $emptyShaLower 'Empty byte array allowed and matches empty SHA-256'
+        $sampleBytes = [System.Text.Encoding]::UTF8.GetBytes('plugin-common-sha-probe')
+        $shaFile = Join-Path $tempRoot 'sha_probe.bin'
+        [System.IO.File]::WriteAllBytes($shaFile, $sampleBytes)
+        Assert-Equal (Get-AgySha256Hex -FilePath $shaFile) (Get-AgySha256Hex -Bytes $sampleBytes) '-FilePath matches -Bytes'
+        Assert-Throws { [void](Get-AgySha256Hex -FilePath (Join-Path $tempRoot 'no_such_sha_file.bin')) } 'does not exist' 'Missing -FilePath throws'
+    }
+
+    Register-TestCase 'ProcessCapture: encoding, large stdin deadlock safety, and structured vs ThrowOnTimeout' {
+        $nodeExe = Resolve-AgyNodeCommand -AllowSystemNodeFallback
+        $utf16Script = "process.stdout.write(Buffer.from('ok-' + String.fromCharCode(0x00E9, 0x4E2D), 'utf16le'))"
+        $encRes = Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments @('-e', $utf16Script) -OutputEncoding ([System.Text.Encoding]::Unicode)
+        Assert-Equal $encRes.ExitCode 0 'UTF-16LE capture exits 0'
+        Assert-Equal $encRes.Stdout ("ok-$([char]0x00E9)$([char]0x4E2D)") 'Invoke-AgyCapturedProcess honors custom -OutputEncoding'
+
+        # Large (>128 KB) stdin + stdout echo must not deadlock pipes
+        $largePayload = ('X' * 131072)
+        $echoScript = "const chunks=[];process.stdin.on('data',c=>chunks.push(c));process.stdin.on('end',()=>{const s=Buffer.concat(chunks).toString('utf8');process.stdout.write(s);});"
+        $pipeRes = Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments @('-e', $echoScript) -StdIn $largePayload -TimeoutMs 15000
+        Assert-Equal $pipeRes.ExitCode 0 'Large stdin/stdout round-trip exits 0'
+        Assert-True (-not $pipeRes.TimedOut) 'Large stdin/stdout round-trip does not time out'
+        Assert-Equal $pipeRes.Stdout.Length $largePayload.Length 'Large stdin/stdout payload preserved without truncation or deadlock'
+
+        # Timeout: structured return by default vs -ThrowOnTimeout
+        $sleepArgs = @('-e', 'setTimeout(() => {}, 10000)')
+        $structTimeout = Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments $sleepArgs -TimeoutMs 150
+        Assert-True $structTimeout.TimedOut 'Short TimeoutMs reports TimedOut=$true'
+        Assert-Equal $structTimeout.ExitCode 124 'TimedOut returns exit code 124'
+
+        Assert-Throws { [void](Invoke-AgyCapturedProcess -FilePath $nodeExe -Arguments $sleepArgs -TimeoutMs 150 -ThrowOnTimeout) } 'timed out after' '-ThrowOnTimeout throws on timeout'
+    }
+
+    Register-TestCase 'TestAssertPrimitives: standalone void Assert-Throws default vs -PassThru' {
+        $primPath = Join-Path $repoRoot 'test\TestAssertPrimitives.ps1'
+        $psPrim = [System.Management.Automation.PowerShell]::Create()
+        try {
+            $null = $psPrim.AddScript({
+                param($HelperPath)
+                . $HelperPath
+                $hasRunner = ($null -ne (Get-Command 'Invoke-TestCase' -ErrorAction SilentlyContinue)) -or
+                    ($null -ne (Get-Command 'Invoke-RegisteredTestCases' -ErrorAction SilentlyContinue))
+                $defaultOut = @(Assert-Throws { throw 'prim-boom-42' } 'prim-boom')
+                $passThruOut = Assert-Throws { throw 'prim-boom-42' } 'prim-boom' -PassThru
+                return [pscustomobject]@{
+                    HasRunner    = [bool]$hasRunner
+                    DefaultCount = $defaultOut.Count
+                    PassThruText = [string]$passThruOut
+                }
+            }).AddArgument($primPath)
+            $res = $psPrim.Invoke() | Select-Object -First 1
+            Assert-True (-not $res.HasRunner) 'TestAssertPrimitives.ps1 defines no Invoke-TestCase or Invoke-RegisteredTestCases'
+            Assert-Equal $res.DefaultCount 0 'Assert-Throws returns nothing by default'
+            Assert-Equal $res.PassThruText 'prim-boom-42' 'Assert-Throws -PassThru returns thrown message'
+        }
+        finally {
+            $psPrim.Dispose()
+        }
+    }
+
+    Register-TestCase 'Mirror-PluginFiles: Invoke-AgyPluginRegistration copy vs link, exclusions, docs/*.{md,json} & empty docs prune' {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $regSrc = Join-Path $tempRoot 'reg_src'
+        foreach ($d in @('assets', 'docs\sub', 'tools\__pycache__', 'sidecars\demo', 'shared\js', 'shared\ui', 'shared\ps')) {
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $regSrc $d))
+        }
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'plugin.json'), '{"id":"reg-demo","version":"1.0.0"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'LICENSE'), 'MIT', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'assets\logo.svg'), '<svg/>', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'assets\panel-dark.png'), 'png', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'docs\GUIDE.md'), '# Guide', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'docs\sub\schema.json'), '{}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'docs\ignored.txt'), 'skip', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'tools\helper.ps1'), "Write-Output 'ok'`r`n", $utf8Bom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'tools\__pycache__\helper.pyc'), 'pyc', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'sidecars\demo\sidecar.json'), '{"command":"node","args":["main.mjs"],"restart_policy":"always","env":{}}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $regSrc 'sidecars\demo\main.mjs'), 'export {}', $utf8NoBom)
+        foreach ($rel in @(
+            'shared\js\sidecarBootstrap.mjs', 'shared\js\dataDir.mjs', 'shared\js\fsAtomic.mjs', 'shared\js\classicUiBundle.mjs',
+            'shared\ui\sidecarClient.js', 'shared\ui\themeSync.js', 'shared\ui\themeTokens.css',
+            'shared\ui\twoClickArm.js', 'shared\ui\toast.js', 'shared\ui\components.css',
+            'shared\ps\Mirror-PluginFiles.ps1', 'shared\ps\PsPrimitives.ps1'
+        )) {
+            [System.IO.File]::WriteAllText((Join-Path $regSrc $rel), '// shared', $utf8NoBom)
+        }
+
+        # 1. Copy mode without -ExtraSharedPs: excludes assets/*.png, docs/*.txt, Mirror-PluginFiles.ps1, and unrequested PsPrimitives.ps1
+        $regCopyDst = Join-Path $tempRoot 'reg_copy_dst'
+        Invoke-AgyPluginRegistration `
+            -SourceRoot $regSrc `
+            -PluginRoot $regCopyDst `
+            -PluginId 'reg-demo' `
+            -SidecarManifestRelPath 'sidecars\demo\sidecar.json' `
+            -SidecarEntryRelPath 'sidecars\demo\main.mjs' `
+            -RequiredRelPaths @('plugin.json', 'assets\logo.svg', 'docs\GUIDE.md', 'docs\sub\schema.json', 'tools\helper.ps1', 'sidecars\demo\main.mjs', 'shared\ui\components.css') `
+            -ForbiddenRelPaths @('assets\panel-dark.png', 'docs\ignored.txt', 'tools\__pycache__', 'shared\ps\Mirror-PluginFiles.ps1', 'shared\ps\PsPrimitives.ps1')
+
+        $copyManifest = ([System.IO.File]::ReadAllText((Join-Path $regCopyDst 'sidecars\demo\sidecar.json'), $utf8NoBom)) | ConvertFrom-Json
+        Assert-Equal $copyManifest.args[0] 'main.mjs' 'Copy mode sets relative sidecar entrypoint arg'
+
+        # 2. Copy mode with -ExtraSharedPs @('PsPrimitives.ps1') AND empty/non-matching src/docs prunes dest/docs
+        [System.IO.File]::Delete((Join-Path $regSrc 'docs\GUIDE.md'))
+        [System.IO.File]::Delete((Join-Path $regSrc 'docs\sub\schema.json'))
+        Invoke-AgyPluginRegistration `
+            -SourceRoot $regSrc `
+            -PluginRoot $regCopyDst `
+            -PluginId 'reg-demo' `
+            -SidecarManifestRelPath 'sidecars\demo\sidecar.json' `
+            -SidecarEntryRelPath 'sidecars\demo\main.mjs' `
+            -ExtraSharedPs @('PsPrimitives.ps1') `
+            -RequiredRelPaths @('shared\ps\PsPrimitives.ps1') `
+            -ForbiddenRelPaths @('docs', 'shared\ps\Mirror-PluginFiles.ps1')
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $regCopyDst 'docs'))) 'Empty dest/docs pruned when no *.md/*.json remain in src/docs'
+
+        # 3. LinkSource mode: junctions tools/ and shared/ and rewrites sidecar entrypoint to forward-slash source path
+        $regLinkDst = Join-Path $tempRoot 'reg_link_dst'
+        Invoke-AgyPluginRegistration `
+            -SourceRoot $regSrc `
+            -PluginRoot $regLinkDst `
+            -PluginId 'reg-demo' `
+            -SidecarManifestRelPath 'sidecars\demo\sidecar.json' `
+            -SidecarEntryRelPath 'sidecars\demo\main.mjs' `
+            -LinkToolsDir $true `
+            -LinkSharedDir $true `
+            -LinkSource `
+            -LinkRequiredRelPaths @('plugin.json', 'tools\helper.ps1', 'shared\js\sidecarBootstrap.mjs', 'sidecars\demo\sidecar.json') `
+            -LinkForbiddenRelPaths @('sidecars\demo\main.mjs')
+
+        foreach ($juncSub in @('tools', 'shared')) {
+            $jAttrs = [System.IO.File]::GetAttributes((Join-Path $regLinkDst $juncSub))
+            Assert-True (($jAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) "LinkSource creates junction for $juncSub"
+        }
+        $linkManifest = ([System.IO.File]::ReadAllText((Join-Path $regLinkDst 'sidecars\demo\sidecar.json'), $utf8NoBom)) | ConvertFrom-Json
+        Assert-Equal $linkManifest.args[0] (($regSrc -replace '\\', '/') + '/sidecars/demo/main.mjs') 'LinkSource writes forward-slash source entrypoint'
     }
 
     Invoke-RegisteredTestCases -Salt 'Test-PluginCommon'

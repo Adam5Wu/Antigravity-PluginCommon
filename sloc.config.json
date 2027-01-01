@@ -5,7 +5,7 @@
   "features": [
     {
       "name": "PowerShell Core, SafeDelete & Release Packaging",
-      "implementation": ["ps/SafeDelete.ps1", "ps/FileAtomic.ps1", "ps/ProcessLiveness.ps1", "ps/Mirror-PluginFiles.ps1", "ps/Build-PluginRelease.ps1"],
+      "implementation": ["ps/PsPrimitives.ps1", "ps/SafeDelete.ps1", "ps/FileAtomic.ps1", "ps/ProcessLiveness.ps1", "ps/Mirror-PluginFiles.ps1", "ps/Build-PluginRelease.ps1"],
       "tests": ["tests/Test-PluginCommon.ps1"]
     },
     {
@@ -35,7 +35,7 @@
     },
     {
       "name": "Lint Configs & Reusable CI/Release Workflows",
-      "implementation": ["lint/*.mjs", "lint/*.psd1", ".github/workflows/*.yml"],
+      "implementation": ["lint/*.mjs", "lint/*.psd1", ".github/workflows/*.yml", ".github/actions/**/*.yml"],
       "tests": []
     }
   ]

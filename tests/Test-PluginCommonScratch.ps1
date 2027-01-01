@@ -13,28 +13,116 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'ps\SafeDelete.ps1')
 . (Join-Path $repoRoot 'ps\TestRamScratch.ps1')
 . (Join-Path $repoRoot 'test\TestAssertions.ps1')
+. (Join-Path $repoRoot 'test\TestSubstDrive.ps1')
 
 Initialize-TestSuiteState
 
-function New-MockSubstDrive {
-    param([Parameter(Mandatory = $true)][string]$TargetDir)
-    foreach ($ltr in @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S', 'Q', 'P', 'N', 'M')) {
-        if ($null -ne (Get-PSDrive -Name $ltr -ErrorAction SilentlyContinue)) { continue }
-        if ([System.IO.Directory]::Exists("${ltr}:\")) { continue }
-        $global:LASTEXITCODE = 0
-        & subst.exe "${ltr}:" $TargetDir 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0 -and [System.IO.Directory]::Exists("${ltr}:\")) {
-            return $ltr
+function Start-LoopbackHttpCapture {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)][int]$MaxRequests = 1,
+        [Parameter(Mandatory = $false)][int]$TimeoutSeconds = 10,
+        [Parameter(Mandatory = $false)][string]$ExpectedLockPath = '',
+        [Parameter(Mandatory = $false)][string]$ExpectedMetaPath = ''
+    )
+
+    $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    $psServer = [System.Management.Automation.PowerShell]::Create()
+    $null = $psServer.AddScript({
+        param($TcpListener, [int]$Limit, [int]$DeadlineSec, [string]$LockCheckPath, [string]$MetaCheckPath)
+        $requests = New-Object System.Collections.Generic.List[object]
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds($DeadlineSec)
+            while ($requests.Count -lt $Limit -and [DateTime]::UtcNow -lt $deadline) {
+                if (-not $TcpListener.Pending()) {
+                    Start-Sleep -Milliseconds 10
+                    continue
+                }
+                $client = $TcpListener.AcceptTcpClient()
+                try {
+                    $stream = $client.GetStream()
+                    $stream.ReadTimeout = 5000
+                    $buf = New-Object byte[] 4096
+                    $sb = New-Object System.Text.StringBuilder
+                    $headerEnd = -1
+                    while ($headerEnd -lt 0) {
+                        $n = $stream.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) { break }
+                        [void]$sb.Append([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
+                        $headerEnd = $sb.ToString().IndexOf("`r`n`r`n", [System.StringComparison]::Ordinal)
+                    }
+                    $rawReq = $sb.ToString()
+                    $body = ''
+                    if ($headerEnd -ge 0) {
+                        $headersPart = $rawReq.Substring(0, $headerEnd)
+                        $bodyPart = $rawReq.Substring($headerEnd + 4)
+                        $contentLen = 0
+                        if ($headersPart -match '(?im)^Content-Length:\s*(\d+)\s*$') {
+                            $contentLen = [int]$Matches[1]
+                        }
+                        $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyPart)
+                        if ($bodyBytes.Length -lt $contentLen) {
+                            $ms = New-Object System.IO.MemoryStream
+                            $ms.Write($bodyBytes, 0, $bodyBytes.Length)
+                            while ($ms.Length -lt $contentLen) {
+                                $n = $stream.Read($buf, 0, $buf.Length)
+                                if ($n -le 0) { break }
+                                $ms.Write($buf, 0, $n)
+                            }
+                            $body = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+                            $ms.Dispose()
+                        }
+                        else {
+                            $body = $bodyPart
+                        }
+                    }
+                    $lockExists = if ([string]::IsNullOrWhiteSpace($LockCheckPath)) { $false } else { [System.IO.File]::Exists($LockCheckPath) }
+                    $metaExists = if ([string]::IsNullOrWhiteSpace($MetaCheckPath)) { $false } else { [System.IO.File]::Exists($MetaCheckPath) }
+                    $respBytes = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
+                    $stream.Write($respBytes, 0, $respBytes.Length)
+                    $stream.Flush()
+                    $parsedBody = $null
+                    try { $parsedBody = $body | ConvertFrom-Json } catch {}
+                    $requests.Add([pscustomobject]@{
+                        Raw                = $rawReq
+                        Body               = $body
+                        Json               = $parsedBody
+                        LockExistsAtNotify = $lockExists
+                        MetaExistsAtNotify = $metaExists
+                    })
+                    if ($null -ne $parsedBody -and $parsedBody.PSObject.Properties['state'] -and [string]$parsedBody.state -eq 'idle') {
+                        break
+                    }
+                }
+                finally {
+                    $client.Close()
+                }
+            }
         }
+        catch {}
+        return @($requests.ToArray())
+    }).AddArgument($listener).AddArgument($MaxRequests).AddArgument($TimeoutSeconds).AddArgument($ExpectedLockPath).AddArgument($ExpectedMetaPath)
+
+    $asyncHandle = $psServer.BeginInvoke()
+    return [pscustomobject]@{
+        Port     = $port
+        Listener = $listener
+        Ps       = $psServer
+        Async    = $asyncHandle
     }
-    throw 'No free drive letter available for mock subst RAMDisk.'
 }
 
-function Remove-MockSubstDrive {
-    param([AllowEmptyString()][string]$DriveLetter)
-    if (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
-        try { & subst.exe "${DriveLetter}:" /d 2>$null | Out-Null } catch {}
-    }
+function Stop-LoopbackHttpCapture {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Capture)
+
+    try { $Capture.Listener.Stop() } catch {}
+    $out = @()
+    try { $out = @($Capture.Ps.EndInvoke($Capture.Async)) } catch {}
+    try { $Capture.Ps.Dispose() } catch {}
+    return $out
 }
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('pc_ps_scratch_' + [Guid]::NewGuid().ToString('N'))
@@ -64,7 +152,7 @@ try {
         $drive = ''
         $outerHandle = $null
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\crb_tests_root"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -154,7 +242,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -179,7 +267,7 @@ try {
         $origAtomicWriteFn = ${function:Write-FileAtomicUtf8}
         $drive = ''
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\sub_fb"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -284,7 +372,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -313,7 +401,7 @@ try {
         }
         $drive = ''
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\rep_root"
             [void][System.IO.Directory]::CreateDirectory($ramRoot)
             $cfgJson = (@{
@@ -367,7 +455,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -458,6 +546,15 @@ try {
         Assert-Equal $snapBadFt.DeadLockFiles.Count 0 'Non-numeric startFileTimeUtc lock must never enter DeadLockFiles'
         Assert-True ([System.IO.File]::Exists($badFtLock)) 'Non-numeric startFileTimeUtc lock must never be auto-pruned'
         [System.IO.File]::Delete($badFtLock)
+
+        # Fail-closed #4 (PC-12): retired legacy <pid>-<ft>.json filename fails closed
+        $legacyLock = Join-Path $locksDir '999999-133000000000000000.json'
+        [System.IO.File]::WriteAllText($legacyLock, '', $utf8NoBom)
+        $snapLegacy = Get-AgyTestLocksSnapshot -LocksDir $locksDir -UserTestsDir $userTestsDir
+        Assert-True $snapLegacy.HasUnresolvedTestLocks 'Retired legacy <pid>-<ft>.json lock must fail closed'
+        Assert-Equal $snapLegacy.DeadLockFiles.Count 0 'Retired legacy <pid>-<ft>.json lock must not enter DeadLockFiles'
+        Assert-True ([System.IO.File]::Exists($legacyLock)) 'Retired legacy <pid>-<ft>.json lock must survive'
+        [System.IO.File]::Delete($legacyLock)
     }
 
     Register-TestCase 'TestRamScratch: Exit-TestRamScratch keep-on-failure retention, symlink refusal, disk-full resilience, and AlwaysClean' {
@@ -485,100 +582,10 @@ try {
         $origAtomicWriteFn = ${function:Write-FileAtomicUtf8}
         $drive = ''
         $activeHandle = $null
-
-        $startIdleWatcher = {
-            param([string]$RtPath, [string]$ExpectedLockPath, [string]$ExpectedMetaPath)
-            $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
-            $listener.Start()
-            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-            [System.IO.File]::WriteAllText($RtPath, (@{ port = $port; token = 'tok-ret'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
-            $psServer = [System.Management.Automation.PowerShell]::Create()
-            $null = $psServer.AddScript({
-                param($TcpListener, [string]$LockCheckPath, [string]$MetaCheckPath)
-                $events = New-Object System.Collections.Generic.List[object]
-                try {
-                    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-                    while ($events.Count -lt 2 -and [DateTime]::UtcNow -lt $deadline) {
-                        if (-not $TcpListener.Pending()) {
-                            Start-Sleep -Milliseconds 10
-                            continue
-                        }
-                        $client = $TcpListener.AcceptTcpClient()
-                        try {
-                            $stream = $client.GetStream()
-                            $stream.ReadTimeout = 3000
-                            $buf = New-Object byte[] 4096
-                            $sb = New-Object System.Text.StringBuilder
-                            $headerEnd = -1
-                            while ($headerEnd -lt 0) {
-                                $n = $stream.Read($buf, 0, $buf.Length)
-                                if ($n -le 0) { break }
-                                [void]$sb.Append([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
-                                $headerEnd = $sb.ToString().IndexOf("`r`n`r`n", [System.StringComparison]::Ordinal)
-                            }
-                            $rawReq = $sb.ToString()
-                            $body = ''
-                            if ($headerEnd -ge 0) {
-                                $headersPart = $rawReq.Substring(0, $headerEnd)
-                                $bodyPart = $rawReq.Substring($headerEnd + 4)
-                                $contentLen = 0
-                                if ($headersPart -match '(?im)^Content-Length:\s*(\d+)\s*$') {
-                                    $contentLen = [int]$Matches[1]
-                                }
-                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyPart)
-                                if ($bodyBytes.Length -lt $contentLen) {
-                                    $ms = New-Object System.IO.MemoryStream
-                                    $ms.Write($bodyBytes, 0, $bodyBytes.Length)
-                                    while ($ms.Length -lt $contentLen) {
-                                        $n = $stream.Read($buf, 0, $buf.Length)
-                                        if ($n -le 0) { break }
-                                        $ms.Write($buf, 0, $n)
-                                    }
-                                    $body = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
-                                    $ms.Dispose()
-                                }
-                                else {
-                                    $body = $bodyPart
-                                }
-                            }
-                            $lockExistsAtNotify = if ([string]::IsNullOrWhiteSpace($LockCheckPath)) { $false } else { [System.IO.File]::Exists($LockCheckPath) }
-                            $metaExistsAtNotify = if ([string]::IsNullOrWhiteSpace($MetaCheckPath)) { $false } else { [System.IO.File]::Exists($MetaCheckPath) }
-                            $respBytes = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
-                            $stream.Write($respBytes, 0, $respBytes.Length)
-                            $stream.Flush()
-                            $parsedBody = $body | ConvertFrom-Json
-                            $events.Add([pscustomobject]@{
-                                State              = [string]$parsedBody.state
-                                LockExistsAtNotify = $lockExistsAtNotify
-                                MetaExistsAtNotify = $metaExistsAtNotify
-                            })
-                            if ([string]$parsedBody.state -eq 'idle') {
-                                break
-                            }
-                        }
-                        finally {
-                            $client.Close()
-                        }
-                    }
-                }
-                catch {}
-                return @($events.ToArray())
-            }).AddArgument($listener).AddArgument($ExpectedLockPath).AddArgument($ExpectedMetaPath)
-            $async = $psServer.BeginInvoke()
-            return [pscustomobject]@{ Listener = $listener; Ps = $psServer; Async = $async }
-        }
-
-        $stopIdleWatcher = {
-            param($Watcher)
-            try { $Watcher.Listener.Stop() } catch {}
-            $out = @()
-            try { $out = @($Watcher.Ps.EndInvoke($Watcher.Async)) } catch {}
-            try { $Watcher.Ps.Dispose() } catch {}
-            return $out
-        }
+        $watcher1 = $null
 
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\ret_root"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -611,10 +618,12 @@ try {
             $pastTime = [DateTime]::UtcNow.AddSeconds(-45)
             [System.IO.Directory]::SetLastWriteTimeUtc($runDir1, $pastTime)
 
-            $watcher1 = & $startIdleWatcher $rtPath $lock1 $meta1
+            $watcher1 = Start-LoopbackHttpCapture -MaxRequests 2 -ExpectedLockPath $lock1 -ExpectedMetaPath $meta1
+            [System.IO.File]::WriteAllText($rtPath, (@{ port = $watcher1.Port; token = 'tok-ret'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
             $exitInfo1 = @(& { Exit-TestRamScratch -Handle $activeHandle -Failed -ExitCode 42 } 6>&1 | ForEach-Object { $_.ToString() }) -join "`n"
             $activeHandle = $null
-            $ipcEv1 = & $stopIdleWatcher $watcher1
+            $ipcEv1 = Stop-LoopbackHttpCapture -Capture $watcher1
+            $watcher1 = $null
 
             Assert-Equal $env:TEMP $origMockTemp 'TEMP restored on failed retention exit'
             Assert-Equal $env:TMP $origMockTemp 'TMP restored on failed retention exit'
@@ -639,7 +648,7 @@ try {
             Assert-True ($exitInfo1 -match [regex]::Escape($runDir1)) 'Retention notice includes runDir path'
             Assert-True ($exitInfo1 -match '10-minute TTL' -and $exitInfo1 -match 'Pin') 'Retention notice mentions 10-minute TTL and Pin'
 
-            $idleEv1 = @($ipcEv1 | Where-Object { $_.State -eq 'idle' }) | Select-Object -First 1
+            $idleEv1 = @($ipcEv1 | Where-Object { $null -ne $_.Json -and $_.Json.state -eq 'idle' }) | Select-Object -First 1
             Assert-True ($null -ne $idleEv1) 'IPC idle notification sent after failed exit'
             Assert-True (-not $idleEv1.LockExistsAtNotify) 'Lock file removed BEFORE IPC idle notification sent'
             Assert-True $idleEv1.MetaExistsAtNotify '.crb-retained.json written BEFORE IPC idle notification sent'
@@ -738,6 +747,9 @@ try {
             Assert-True (-not [System.IO.File]::Exists($lock5)) 'AGY_TEST_ALWAYS_CLEAN=1 deletes lock file on -Failed'
         }
         finally {
+            if ($null -ne $watcher1) {
+                try { $null = Stop-LoopbackHttpCapture -Capture $watcher1 } catch {}
+            }
             Set-Item -Path 'Function:\Write-FileAtomicUtf8' -Value $origAtomicWriteFn
             if ($null -ne $activeHandle -and $activeHandle.Active) {
                 try { Exit-TestRamScratch -Handle $activeHandle -AlwaysClean -Quiet } catch {}
@@ -750,7 +762,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -971,7 +983,7 @@ try {
         $drive = ''
         $activeHandle = $null
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\pct_root"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -1097,11 +1109,11 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
-    Register-TestCase 'TestRamScratch: Send-AgyCrbIpcNotify, Send-AgyTestIpcNotify wrapper & Resolve-AgyTestLowSpaceWarnPct DefaultPct' {
+    Register-TestCase 'TestRamScratch: Send-AgyCrbIpcNotify & Resolve-AgyTestLowSpaceWarnPct DefaultPct' {
         # 1. Resolve-AgyTestLowSpaceWarnPct -DefaultPct clamping & fallback
         Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null) 10 'DefaultPct defaults to 10'
         Assert-Equal (Resolve-AgyTestLowSpaceWarnPct -BuildConfig $null -DefaultPct 15) 15 'Custom DefaultPct 15 respected'
@@ -1142,99 +1154,29 @@ try {
         [System.IO.File]::WriteAllText($rtPath, '{"port":54321,"token":"tok-1","pid":999999}', $utf8NoBom)
         Assert-True (-not (Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'custom-ev')) 'Dead PID returns false'
 
-        $invokeSingleHttpCapture = {
-            param([scriptblock]$Action)
-            $listener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
-            $listener.Start()
-            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-            $psServer = [System.Management.Automation.PowerShell]::Create()
-            try {
-                $null = $psServer.AddScript({
-                    param($TcpListener)
-                    $client = $TcpListener.AcceptTcpClient()
-                    try {
-                        $stream = $client.GetStream()
-                        $stream.ReadTimeout = 5000
-                        $buf = New-Object byte[] 4096
-                        $sb = New-Object System.Text.StringBuilder
-                        $headerEnd = -1
-                        while ($headerEnd -lt 0) {
-                            $n = $stream.Read($buf, 0, $buf.Length)
-                            if ($n -le 0) { break }
-                            [void]$sb.Append([System.Text.Encoding]::UTF8.GetString($buf, 0, $n))
-                            $headerEnd = $sb.ToString().IndexOf("`r`n`r`n", [System.StringComparison]::Ordinal)
-                        }
-                        $rawReq = $sb.ToString()
-                        $body = ''
-                        if ($headerEnd -ge 0) {
-                            $headersPart = $rawReq.Substring(0, $headerEnd)
-                            $bodyPart = $rawReq.Substring($headerEnd + 4)
-                            $contentLen = 0
-                            if ($headersPart -match '(?im)^Content-Length:\s*(\d+)\s*$') {
-                                $contentLen = [int]$Matches[1]
-                            }
-                            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyPart)
-                            if ($bodyBytes.Length -lt $contentLen) {
-                                $ms = New-Object System.IO.MemoryStream
-                                $ms.Write($bodyBytes, 0, $bodyBytes.Length)
-                                while ($ms.Length -lt $contentLen) {
-                                    $n = $stream.Read($buf, 0, $buf.Length)
-                                    if ($n -le 0) { break }
-                                    $ms.Write($buf, 0, $n)
-                                }
-                                $body = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
-                                $ms.Dispose()
-                            }
-                            else {
-                                $body = $bodyPart
-                            }
-                        }
-                        $respBytes = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n{}")
-                        $stream.Write($respBytes, 0, $respBytes.Length)
-                        $stream.Flush()
-                        return [pscustomobject]@{ Raw = $rawReq; Body = $body }
-                    }
-                    finally {
-                        $client.Close()
-                    }
-                }).AddArgument($listener)
-                $asyncHandle = $psServer.BeginInvoke()
-                $actionResult = & $Action $port
-                $serverOut = $psServer.EndInvoke($asyncHandle) | Select-Object -First 1
-                return [pscustomobject]@{ Result = $actionResult; Request = $serverOut }
-            }
-            finally {
-                try { $listener.Stop() } catch {}
-                $psServer.Dispose()
+        $cap = Start-LoopbackHttpCapture -MaxRequests 1
+        try {
+            [System.IO.File]::WriteAllText($rtPath, (@{ port = $cap.Port; token = 'tok-crb'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
+            $sendOk = Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'build-lock-change' -Payload @{ project = 'demo'; active = $true; event = 'ignored-override' } -TimeoutMs 3000
+            $capturedReq = (Stop-LoopbackHttpCapture -Capture $cap) | Select-Object -First 1
+            $cap = $null
+        }
+        finally {
+            if ($null -ne $cap) {
+                try { $null = Stop-LoopbackHttpCapture -Capture $cap } catch {}
             }
         }
-
-        $customRes = & $invokeSingleHttpCapture {
-            param([int]$Port)
-            [System.IO.File]::WriteAllText($rtPath, (@{ port = $Port; token = 'tok-crb'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
-            Send-AgyCrbIpcNotify -DataDir $ipcDir -EventName 'build-lock-change' -Payload @{ project = 'demo'; active = $true; event = 'ignored-override' } -TimeoutMs 3000
-        }
-        Assert-True $customRes.Result 'Send-AgyCrbIpcNotify returns true on HTTP 200'
-        Assert-True ($customRes.Request.Raw -match 'POST /ipc/notify ') 'Targets POST /ipc/notify'
-        Assert-True ($customRes.Request.Raw -match 'Authorization:\s*Bearer tok-crb') 'Sends bearer token'
-        $customPayload = $customRes.Request.Body | ConvertFrom-Json
+        Assert-True $sendOk 'Send-AgyCrbIpcNotify returns true on HTTP 200'
+        Assert-True ($null -ne $capturedReq) 'Loopback HTTP capture received request'
+        Assert-True ($capturedReq.Raw -match 'POST /ipc/notify ') 'Targets POST /ipc/notify'
+        Assert-True ($capturedReq.Raw -match 'Authorization:\s*Bearer tok-crb') 'Sends bearer token'
+        $customPayload = $capturedReq.Body | ConvertFrom-Json
         Assert-Equal $customPayload.event 'build-lock-change' 'Custom EventName preserved over Payload.event'
         Assert-Equal $customPayload.project 'demo' 'Custom payload project preserved'
         Assert-Equal ([bool]$customPayload.active) $true 'Custom payload boolean preserved'
-
-        $wrapRes = & $invokeSingleHttpCapture {
-            param([int]$Port)
-            [System.IO.File]::WriteAllText($rtPath, (@{ port = $Port; token = 'tok-wrap'; pid = [int]$PID } | ConvertTo-Json -Compress), $utf8NoBom)
-            Send-AgyTestIpcNotify -DataDir $ipcDir -Project 'UnitProj' -State 'idle' -TimeoutMs 3000
-        }
-        Assert-True $wrapRes.Result 'Send-AgyTestIpcNotify wrapper returns true on HTTP 200'
-        $wrapPayload = $wrapRes.Request.Body | ConvertFrom-Json
-        Assert-Equal $wrapPayload.event 'test-lock-change' 'Wrapper uses test-lock-change event'
-        Assert-Equal $wrapPayload.project 'UnitProj' 'Wrapper forwards project'
-        Assert-Equal $wrapPayload.state 'idle' 'Wrapper forwards state'
     }
 
-    Register-TestCase 'TestRamScratch: config.json vmWarmupEnabled, vmWarmupMinMB, and legacy vmWarmupTriggerMB migration' {
+    Register-TestCase 'TestRamScratch: config.json vmWarmupEnabled and vmWarmupMinMB' {
         $caseDir = Join-Path $tempRoot 'ram_warmup_cfg'
         $substBack = Join-Path $caseDir 'subst_back'
         $crbData = Join-Path $caseDir 'crb_data'
@@ -1250,7 +1192,7 @@ try {
 
         $drive = ''
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\vmcfg_root"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -1301,24 +1243,7 @@ try {
             $tHighClamp = Resolve-AgyTestRamTarget -MinFreeMB 1
             Assert-Equal ([int]$tHighClamp.VmWarmupMinMB) 65536 'vmWarmupMinMB > 65536 clamped to 65536'
 
-            # 4. Legacy vmWarmupTriggerMB migration (including < 256 floor and non-bool check)
-            & $writeWarmupCfg @{ vmWarmupTriggerMB = 1024 }
-            $tMig = Resolve-AgyTestRamTarget -MinFreeMB 1
-            Assert-Equal ([int]$tMig.VmWarmupMinMB) 1024 'Legacy vmWarmupTriggerMB=1024 migrates to 1024'
-
-            & $writeWarmupCfg @{ vmWarmupTriggerMB = 128 }
-            $tMigFloor = Resolve-AgyTestRamTarget -MinFreeMB 1
-            Assert-Equal ([int]$tMigFloor.VmWarmupMinMB) 256 'Legacy vmWarmupTriggerMB=128 migrates with 256 floor'
-
-            & $writeWarmupCfg @{ vmWarmupTriggerMB = $true }
-            $tMigBool = Resolve-AgyTestRamTarget -MinFreeMB 1
-            Assert-Equal ([int]$tMigBool.VmWarmupMinMB) 512 'Boolean vmWarmupTriggerMB ignored and falls back to 512'
-
-            & $writeWarmupCfg @{ vmWarmupMinMB = 768; vmWarmupTriggerMB = 1536 }
-            $tBoth = Resolve-AgyTestRamTarget -MinFreeMB 1
-            Assert-Equal ([int]$tBoth.VmWarmupMinMB) 768 'Explicit vmWarmupMinMB takes precedence over legacy vmWarmupTriggerMB'
-
-            # 5. -RamDiskRoot override reads config.json when present and defaults to ($true, 256) when missing/no-build
+            # 4. -RamDiskRoot override reads config.json when present and defaults to ($true, 256) when missing/no-build
             & $writeWarmupCfg @{ vmWarmupEnabled = $false; vmWarmupMinMB = 800 }
             $tOvWithCfg = Resolve-AgyTestRamTarget -MinFreeMB 1 -RamDiskRoot $ramRoot
             Assert-Equal ([bool]$tOvWithCfg.VmWarmupEnabled) $false '-RamDiskRoot reads vmWarmupEnabled from config.json'
@@ -1343,7 +1268,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -1372,7 +1297,7 @@ try {
         $drive = ''
         $activeHandle = $null
         try {
-            $drive = New-MockSubstDrive -TargetDir $substBack
+            $drive = New-AgyTestSubstDrive -BackingPath $substBack
             $ramRoot = "${drive}:\gate_root"
             $locksDir = Join-Path $ramRoot 'tests\.locks'
             [void][System.IO.Directory]::CreateDirectory($locksDir)
@@ -1522,7 +1447,7 @@ try {
                     [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], 'Process')
                 }
             }
-            Remove-MockSubstDrive -DriveLetter $drive
+            Remove-AgyTestSubstDrive -DriveLetter $drive
         }
     }
 
@@ -1575,6 +1500,66 @@ try {
         }
         finally {
             $psIso.Dispose()
+        }
+    }
+
+    Register-TestCase 'TestSubstDrive: Invoke-WithTestFileLock, Get-AgyFreeTestDriveLetters (-ExcludeLetters / -CheckDosDevice) & New/Remove-AgyTestSubstDrive' {
+        $caseDir = Join-Path $tempRoot 'test_subst_drive'
+        $lockTmp = Join-Path $caseDir 'lock_tmp'
+        $substBack = Join-Path $caseDir 'subst_back'
+        foreach ($d in @($lockTmp, $substBack)) {
+            [void][System.IO.Directory]::CreateDirectory($d)
+        }
+
+        $savedFixed = [System.Environment]::GetEnvironmentVariable('AGY_TEST_FIXED_TEMP_DIR', 'Process')
+        $mapped = ''
+        try {
+            $env:AGY_TEST_FIXED_TEMP_DIR = $lockTmp
+
+            # 1. Invoke-WithTestFileLock acquires, runs, and cleans up even on throw
+            $lockName = 'pc_unit_lock_' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+            $lockFile = Join-Path $lockTmp "$lockName.lock"
+            $val = Invoke-WithTestFileLock -Name $lockName -ScriptBlock {
+                Assert-True ([System.IO.File]::Exists($lockFile)) 'Lock file exists inside critical section'
+                return 'lock-ok'
+            }
+            Assert-Equal $val 'lock-ok' 'Invoke-WithTestFileLock returns scriptblock result'
+            Assert-True (-not [System.IO.File]::Exists($lockFile)) 'Lock file deleted after Invoke-WithTestFileLock'
+
+            Assert-Throws {
+                Invoke-WithTestFileLock -Name $lockName -ScriptBlock { throw 'inner-lock-err' }
+            } 'inner-lock-err' 'Invoke-WithTestFileLock propagates inner throw'
+            Assert-True (-not [System.IO.File]::Exists($lockFile)) 'Lock file cleaned up even when scriptblock throws'
+
+            # 2. Stale lock reclamation
+            [System.IO.File]::WriteAllText($lockFile, '999999:0', (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::SetLastWriteTimeUtc($lockFile, [DateTime]::UtcNow.AddSeconds(-10))
+            $reclaimedVal = Invoke-WithTestFileLock -Name $lockName -StaleMs 500 -TimeoutMs 5000 -ScriptBlock { 'reclaimed-ok' }
+            Assert-Equal $reclaimedVal 'reclaimed-ok' 'Stale lock reclaimed cleanly'
+            Assert-True (-not [System.IO.File]::Exists($lockFile)) 'Reclaimed lock deleted on exit'
+
+            # 3. Get-AgyFreeTestDriveLetters -ExcludeLetters & -CheckDosDevice + New/Remove-AgyTestSubstDrive
+            $twoLetters = @(Get-AgyFreeTestDriveLetters -Count 2 -CheckDosDevice)
+            Assert-Equal $twoLetters.Count 2 'Get-AgyFreeTestDriveLetters -Count 2 returns 2 letters'
+            $exclFirst = $twoLetters[0]
+            $afterExcl = @(Get-AgyFreeTestDriveLetters -Count 1 -ExcludeLetters @($exclFirst) -CheckDosDevice)
+            Assert-True ($afterExcl[0] -ne $exclFirst) '-ExcludeLetters omits excluded letter'
+
+            $mapped = New-AgyTestSubstDrive -BackingPath $substBack -ExcludeLetters @($exclFirst) -CheckDosDevice
+            Assert-True ($mapped -ne $exclFirst) 'New-AgyTestSubstDrive honors -ExcludeLetters'
+            Assert-True ([System.IO.Directory]::Exists("${mapped}:\")) 'New-AgyTestSubstDrive mounts accessible drive'
+            Remove-AgyTestSubstDrive -DriveLetter $mapped
+            Assert-True (-not [System.IO.Directory]::Exists("${mapped}:\")) 'Remove-AgyTestSubstDrive unmounts drive'
+            $mapped = ''
+        }
+        finally {
+            Remove-AgyTestSubstDrive -DriveLetter $mapped
+            if ($null -eq $savedFixed) {
+                Remove-Item Env:\AGY_TEST_FIXED_TEMP_DIR -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:AGY_TEST_FIXED_TEMP_DIR = $savedFixed
+            }
         }
     }
 

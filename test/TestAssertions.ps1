@@ -6,12 +6,17 @@
 
 Set-StrictMode -Version Latest
 
+$_agyTestAssertPrimitivesPath = Join-Path $PSScriptRoot 'TestAssertPrimitives.ps1'
+if (-not [System.IO.File]::Exists($_agyTestAssertPrimitivesPath)) {
+    throw "Required shared TestAssertPrimitives helper not found: '$_agyTestAssertPrimitivesPath'."
+}
+. $_agyTestAssertPrimitivesPath
 $_agyTestOrderPath = Join-Path $PSScriptRoot 'TestOrder.ps1'
 if (-not [System.IO.File]::Exists($_agyTestOrderPath)) {
     throw "Required shared TestOrder helper not found: '$_agyTestOrderPath'."
 }
 . $_agyTestOrderPath
-Remove-Variable -Name _agyTestOrderPath -ErrorAction SilentlyContinue
+Remove-Variable -Name _agyTestAssertPrimitivesPath, _agyTestOrderPath -ErrorAction SilentlyContinue
 
 $script:AgyTestPassed = 0
 $script:AgyTestFailed = 0
@@ -24,57 +29,6 @@ function Initialize-TestSuiteState {
     $script:AgyTestPassed = 0
     $script:AgyTestFailed = 0
     $script:AgyTestRegisteredCases = New-Object 'System.Collections.Generic.List[object]'
-}
-
-function Assert-True {
-    [CmdletBinding()]
-    param(
-        [bool]$Condition,
-        [string]$Message = 'Assertion failed'
-    )
-
-    if (-not $Condition) {
-        throw "Assertion failed: $Message"
-    }
-}
-
-function Assert-Equal {
-    [CmdletBinding()]
-    param(
-        $Actual,
-        $Expected,
-        [string]$Message = 'Values are not equal'
-    )
-
-    if ($Actual -ne $Expected) {
-        throw "Assertion failed ($Message): expected '$Expected', got '$Actual'."
-    }
-}
-
-function Assert-Throws {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)][scriptblock]$Body,
-        [string]$ExpectedPattern = '',
-        [string]$Message = 'Expected exception'
-    )
-
-    $threw = $false
-    $errMsg = ''
-    try {
-        & $Body | Out-Null
-    }
-    catch {
-        $threw = $true
-        $errMsg = $_.Exception.Message
-    }
-
-    if (-not $threw) {
-        throw "$Message (did not throw)"
-    }
-    if (-not [string]::IsNullOrEmpty($ExpectedPattern) -and ($errMsg -notmatch $ExpectedPattern)) {
-        throw "$Message (error '$errMsg' did not match '$ExpectedPattern')"
-    }
 }
 
 function Register-TestCase {

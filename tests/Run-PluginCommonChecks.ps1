@@ -9,7 +9,6 @@ param(
     [string[]]$Only = @(),
 
     [Parameter(Mandatory = $false)]
-    [Alias('Serial')]
     [switch]$Sequential,
 
     [Parameter(Mandatory = $false)]
@@ -44,7 +43,6 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'test\TestRunnerCore.ps1')
 
-$psExe = Join-Path $PSHOME 'powershell.exe'
 $encodingScript = Join-Path $repoRoot 'test\Invoke-RepoEncodingAndDocsCheck.ps1'
 
 $suites = @(
@@ -142,13 +140,13 @@ $suites = @(
         CiSafe = $true
     },
     [pscustomobject]@{
-        Name       = 'EncodingAndSyntax'
-        Kind       = 'custom'
-        FilePath   = $psExe
-        Arguments  = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $encodingScript, '-RepoRoot', $repoRoot, '-IncludeShared')
-        UsesNode   = $true
-        Weight     = 10
-        CiSafe     = $true
+        Name      = 'EncodingAndSyntax'
+        Kind      = 'ps1'
+        Path      = $encodingScript
+        Arguments = @('-RepoRoot', $repoRoot, '-IncludeShared')
+        UsesNode  = $true
+        Weight    = 10
+        CiSafe    = $true
     }
 )
 

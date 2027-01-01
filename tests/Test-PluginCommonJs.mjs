@@ -58,15 +58,23 @@ import {
 import {
   apiFetch,
   apiJson,
-  apiPost,
   apiPostJson,
 } from '../ui/sidecarClient.js';
 import {
-  initThemeSync,
   observeThemeScheme,
   syncThemeScheme,
 } from '../ui/themeSync.js';
-import { TwoClickArmController } from '../ui/twoClickArm.js';
+import {
+  TwoClickArmController,
+  createTwoClickButtonManager,
+  getArmStyleVars,
+} from '../ui/twoClickArm.js';
+import { createToastController } from '../ui/toast.js';
+import {
+  createDocumentWindowMock,
+  makeClassList,
+  makeElement,
+} from '../test/domSandbox.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -736,25 +744,32 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'ui/twoClickArm: deterministic clock injection (now) for guard, expiration, and tick ratio',
+    name: 'ui/twoClickArm: deterministic clock injection (now) for guard, expiration, and getState',
     fn: (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
     let fakeNow = 10000;
-    const ticks = [];
     const events = [];
     const ctl = new TwoClickArmController({
       ttlMs: 1000,
       guardMs: 250,
-      tickIntervalMs: 100,
       now: () => fakeNow,
       onArm: (k, ctx) => events.push(['arm', k, ctx.armedAt]),
       onConfirm: (k, ctx) => events.push(['confirm', k, ctx.armedAt]),
       onExpire: (k, ctx) => events.push(['expire', k, ctx.armedAt]),
-      onTick: (k, ratio) => ticks.push([k, Number(ratio.toFixed(4))]),
     });
 
+    assert.equal(ctl.getState('k1').phase, 'idle');
     assert.equal(ctl.trigger('k1'), 'armed');
+    assert.deepEqual(ctl.getState('k1'), {
+      key: 'k1',
+      phase: 'armed',
+      armedAt: 10000,
+      expiresAt: 11000,
+      ttlMs: 1000,
+      guardMs: 250,
+      payload: null,
+    });
     fakeNow = 10200;
     t.mock.timers.tick(200);
     assert.equal(ctl.trigger('k1'), 'guarded');
@@ -762,11 +777,13 @@ const jsUnitCases = [
     fakeNow = 10250;
     assert.equal(ctl.trigger('k1'), 'confirmed');
     assert.equal(ctl.isArmed('k1'), false);
+    assert.equal(ctl.getState('k1').phase, 'idle');
 
     fakeNow = 20000;
     ctl.arm('scan', { ttlMs: 1000 });
     fakeNow = 20400;
     t.mock.timers.tick(400);
+    assert.equal(ctl.isArmed('scan'), true);
     fakeNow = 21000;
     t.mock.timers.tick(600);
     assert.equal(ctl.isArmed('scan'), false);
@@ -777,24 +794,18 @@ const jsUnitCases = [
       ['arm', 'scan', 20000],
       ['expire', 'scan', 20000],
     ]);
-    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 1));
-    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 0.8));
-    assert.ok(ticks.some(([k, r]) => k === 'k1' && r === 0));
-    assert.ok(ticks.some(([k, r]) => k === 'scan' && r === 0.6));
-    assert.ok(ticks.some(([k, r]) => k === 'scan' && r === 0));
   } finally {
     t.mock.timers.reset();
   }
     },
   },
   {
-    name: 'ui/twoClickArm: keyed guard, confirm, onExpire, cancel, and destroy',
+    name: 'ui/twoClickArm: keyed guard, confirm, exclusive mode, async prepare/confirm/onError, cancel & destroy',
     fn: async () => {
   const log = [];
   const ctl = new TwoClickArmController({
     ttlMs: 120,
     guardMs: 40,
-    tickIntervalMs: 25,
     onArm: (k, ctx) => log.push(['arm', k, ctx.payload]),
     onConfirm: (k, ctx) => log.push(['confirm', k, ctx.payload]),
     onExpire: (k, ctx) => log.push(['expire', k, ctx.payload]),
@@ -834,6 +845,353 @@ const jsUnitCases = [
     ['arm', 'd1', null],
     ['cancel', 'd1', 'destroy'],
   ]);
+
+  // Exclusive + async prepare + async confirm ('submitting') + onError recovery
+  let now = 1000;
+  const prepResolvers = [];
+  let resolveConfirm;
+  const phases = [];
+  const errors = [];
+  const cancels = [];
+  const asyncCtl = new TwoClickArmController({
+    ttlMs: 800,
+    guardMs: 50,
+    exclusive: true,
+    now: () => now,
+    prepare: () =>
+      new Promise((resolve) => {
+        prepResolvers.push(resolve);
+      }),
+    confirm: () =>
+      new Promise((resolve) => {
+        resolveConfirm = resolve;
+      }),
+    onPhaseChange: (k, st) => phases.push([k, st.phase]),
+    onCancel: (k, ctx) => cancels.push([k, ctx.reason]),
+    onError: (k, err) => errors.push([k, err.message]),
+  });
+
+  const pArmA = asyncCtl.trigger('a');
+  assert.equal(asyncCtl.getState('a').phase, 'arming');
+  assert.equal(asyncCtl.trigger('a'), 'busy');
+
+  // Exclusive arming of 'b' cancels 'a' mid-prepare so stale resolvePrep returns 'cancelled'
+  const pArmB = asyncCtl.trigger('b');
+  prepResolvers[0]({ ttlMs: 600, payload: { stale: true } });
+  prepResolvers[1]({ ttlMs: 600, payload: { ready: true } });
+  assert.equal(await pArmA, 'cancelled');
+  assert.equal(await pArmB, 'armed');
+  assert.equal(asyncCtl.getState('b').phase, 'armed');
+
+  // Confirm transitions to 'submitting'; second trigger/cancel/arm returns busy/false
+  now += 100;
+  const pConfirmB = asyncCtl.trigger('b');
+  assert.equal(asyncCtl.getState('b').phase, 'submitting');
+  assert.equal(asyncCtl.trigger('b'), 'busy');
+  assert.equal(asyncCtl.arm('b'), 'busy');
+  assert.equal(asyncCtl.cancel('b'), false);
+  resolveConfirm('done');
+  assert.equal(await pConfirmB, 'confirmed');
+  assert.equal(asyncCtl.getState('b').phase, 'idle');
+
+  // Error inside prepare and confirm invokes onError and resets to idle
+  let rejectNext = false;
+  const errCtl = new TwoClickArmController({
+    ttlMs: 500,
+    guardMs: 0,
+    now: () => now,
+    prepare: async () => {
+      if (!rejectNext) throw new Error('prep-fail');
+      return { payload: { ok: 1 } };
+    },
+    confirm: async () => {
+      throw new Error('confirm-fail');
+    },
+    onError: (k, err) => errors.push([k, err.message]),
+  });
+  assert.equal(await errCtl.trigger('ep'), 'error');
+  assert.equal(errCtl.getState('ep').phase, 'idle');
+  rejectNext = true;
+  assert.equal(await errCtl.trigger('ec'), 'armed');
+  assert.equal(await errCtl.trigger('ec'), 'error');
+  assert.equal(errCtl.getState('ec').phase, 'idle');
+
+  asyncCtl.destroy();
+  errCtl.destroy();
+  assert.ok(cancels.some(([k, r]) => k === 'a' && r === 'exclusive'));
+  assert.ok(phases.some(([k, ph]) => k === 'b' && ph === 'submitting'));
+  assert.deepEqual(errors, [
+    ['ep', 'prep-fail'],
+    ['ec', 'confirm-fail'],
+  ]);
+    },
+  },
+  {
+    name: 'ui/twoClickArm: getArmStyleVars and createTwoClickButtonManager',
+    fn: () => {
+  assert.deepEqual(getArmStyleVars(null, 1000), { '--agy-arm-ms': null, '--agy-arm-delay': null });
+  assert.deepEqual(getArmStyleVars({ phase: 'idle', ttlMs: 1500, armedAt: 500 }, 1000), {
+    '--agy-arm-ms': null,
+    '--agy-arm-delay': null,
+  });
+  assert.deepEqual(getArmStyleVars({ phase: 'armed', ttlMs: 1500, armedAt: 1000 }, 1000), {
+    '--agy-arm-ms': '1500ms',
+    '--agy-arm-delay': '0ms',
+  });
+  assert.deepEqual(getArmStyleVars({ phase: 'armed', ttlMs: 1500, armedAt: 1000 }, 1350), {
+    '--agy-arm-ms': '1500ms',
+    '--agy-arm-delay': '-350ms',
+  });
+
+  let now = 5000;
+  let busy = false;
+  const events = [];
+  const mgr = createTwoClickButtonManager({
+    ttlMs: 1000,
+    guardMs: 200,
+    now: () => now,
+    isBusy: () => busy,
+    onConfirm: (k, ctx) => events.push(['mgr-confirm', k, ctx.payload]),
+  });
+
+  const btn1 = makeElement({ id: 'btn1', tagName: 'BUTTON' });
+  const lbl1 = makeElement({ id: 'lbl1', tagName: 'SPAN' });
+  lbl1.classList.add('agy-confirm-label');
+  lbl1.textContent = 'Delete';
+  lbl1.dataset.idleLabel = 'Delete';
+  lbl1.dataset.confirmLabel = 'Confirm';
+  btn1.appendChild(lbl1);
+
+  const reg1 = mgr.register({
+    id: 'del',
+    btn: btn1,
+    idleLabel: 'Delete',
+    armedLabel: 'Confirm',
+    idleAria: 'Delete item',
+    armedAria: 'Confirm delete item',
+    onDisarm: (k) => events.push(['disarm', k]),
+  });
+
+  assert.equal(reg1.handleClick('item1', (k) => events.push(['cb', k]), { payload: { id: 1 } }), 'armed');
+  assert.equal(reg1.armed, true);
+  assert.equal(reg1.armedKey, 'item1');
+  assert.equal(btn1.classList.contains('armed'), true);
+  assert.equal(lbl1.textContent, 'Confirm');
+  assert.equal(btn1.getAttribute('aria-label'), 'Confirm delete item');
+  assert.equal(btn1.style.getPropertyValue('--agy-arm-ms'), '1000ms');
+
+  // Guarded inside guardMs
+  now += 100;
+  assert.equal(reg1.handleClick('item1'), 'guarded');
+
+  // Disabled / busy ignored cleanly
+  busy = true;
+  assert.equal(reg1.handleClick('item1'), 'ignored');
+  busy = false;
+  btn1.disabled = true;
+  assert.equal(reg1.handleClick('item1'), 'ignored');
+  btn1.disabled = false;
+
+  // Dynamic triggerButton exclusively disarms reg1 before arming dynBtn
+  const dynBtn = makeElement({ id: 'dyn', tagName: 'BUTTON' });
+  dynBtn.textContent = 'Remove';
+  assert.equal(mgr.triggerButton(dynBtn, 'dyn:1', { armedLabel: 'Sure?' }), 'armed');
+  assert.equal(reg1.armed, false);
+  assert.equal(btn1.classList.contains('armed'), false);
+  assert.equal(lbl1.textContent, 'Delete');
+  assert.equal(btn1.getAttribute('aria-label'), 'Delete item');
+  assert.equal(btn1.style.getPropertyValue('--agy-arm-ms'), '');
+  assert.equal(mgr.getArmedKey(), 'dyn:1');
+
+  now += 250;
+  assert.equal(mgr.triggerButton(dynBtn, 'dyn:1', { payload: { ok: true } }), 'confirmed');
+  assert.equal(dynBtn.classList.contains('armed'), false);
+  assert.equal(mgr.getArmedKey(), '');
+
+  mgr.destroy();
+  assert.deepEqual(events, [
+    ['disarm', 'del:item1'],
+    ['mgr-confirm', 'dyn:1', { ok: true }],
+  ]);
+    },
+  },
+  {
+    name: 'ui/toast: createToastController manages visibility, error tone, auto-hide TTL, click dismiss & destroy',
+    fn: (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const el = makeElement({ id: 'toast', tagName: 'DIV', syncDispatch: true });
+    el.setAttribute('aria-hidden', 'true');
+
+    const toast = createToastController(() => el, {
+      defaultTtlMs: 500,
+      defaultIsError: true,
+    });
+
+    assert.equal(toast.show('Boom'), true);
+    assert.equal(el.textContent, 'Boom');
+    assert.equal(el.classList.contains('visible'), true);
+    assert.equal(el.classList.contains('error'), true);
+    assert.equal(el.getAttribute('aria-hidden'), 'false');
+
+    // Non-error override and timer reset
+    t.mock.timers.tick(300);
+    assert.equal(toast.show('Saved', { isError: false, ttlMs: 400 }), true);
+    assert.equal(el.textContent, 'Saved');
+    assert.equal(el.classList.contains('error'), false);
+
+    // 250ms later (< 400ms), still visible because previous 500ms timer was cleared
+    t.mock.timers.tick(250);
+    assert.equal(el.classList.contains('visible'), true);
+
+    t.mock.timers.tick(200);
+    assert.equal(el.classList.contains('visible'), false);
+    assert.equal(el.getAttribute('aria-hidden'), 'true');
+
+    // Click-to-dismiss
+    assert.equal(toast.show('Dismiss me', { ttlMs: 0 }), true);
+    assert.equal(el.classList.contains('visible'), true);
+    el.dispatch('click');
+    assert.equal(el.classList.contains('visible'), false);
+    assert.equal(el.getAttribute('aria-hidden'), 'true');
+
+    // Destroy detaches and ignores further show() calls
+    assert.equal(toast.show('Before destroy'), true);
+    toast.destroy();
+    assert.equal(el.classList.contains('visible'), false);
+    assert.equal(toast.show('After destroy'), false);
+
+    // Null element returns false cleanly
+    const missingToast = createToastController(null);
+    assert.equal(missingToast.show('ignored'), false);
+    missingToast.destroy();
+  } finally {
+    t.mock.timers.reset();
+  }
+    },
+  },
+  {
+    name: 'test/domSandbox: satisfies all 11 DOM mock contracts',
+    fn: async () => {
+  const dom = createDocumentWindowMock({
+    syncDispatch: false,
+    textContentClearMode: 'any',
+    innerHTMLClearMode: 'empty',
+    initialLocalStorage: { theme: 'dark' },
+  });
+  assert.equal(dom.localStorage.getItem('theme'), 'dark');
+
+  // 1 & 2. Options factory + synchronized el.attrs / getAttribute(null) + lowercase HTML attrs
+  const box = dom.makeElement({ id: 'box', tagName: 'div' });
+  assert.equal(box.tagName, 'DIV');
+  assert.equal(box.getAttribute('data-missing'), null);
+  box.setAttribute('Data-Role', 'panel');
+  assert.equal(box.attrs['data-role'], 'panel');
+  assert.equal(box.getAttribute('data-role'), 'panel');
+  assert.equal(box.hasAttribute('DATA-ROLE'), true);
+  box.removeAttribute('data-role');
+  assert.equal(box.hasAttribute('data-role'), false);
+
+  // 3. createElementNS preserves lowercase tag & case-sensitive attrs
+  const svg = dom.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  assert.equal(svg.tagName, 'svg');
+  assert.equal(svg.getAttribute('viewBox'), '0 0 24 24');
+  assert.equal(svg.attrs.viewBox, '0 0 24 24');
+
+  // 4, 5, 6. Fragments, text nodes, appendChild/append re-parenting & parent/child links
+  const frag = dom.document.createDocumentFragment();
+  const c1 = dom.document.createElement('span');
+  const c2 = dom.document.createElement('button');
+  frag.append('hello', c1, c2);
+  box.appendChild(frag);
+  assert.equal(frag.children.length, 0);
+  assert.equal(box.firstChild.data, 'hello');
+  assert.equal(box.firstElementChild, c1);
+  assert.equal(box.childElementCount, 2);
+  assert.equal(c1._parent, box);
+  assert.equal(c1.parentNode, box);
+
+  // Re-order existing child and re-parent across containers
+  box.appendChild(c1);
+  assert.equal(box.children.filter((n) => n === c1).length, 1);
+  assert.equal(box.children[box.children.length - 1], c1);
+  const other = dom.document.createElement('div');
+  other.appendChild(c2);
+  assert.equal(box.contains(c2), false);
+  assert.equal(c2.parentNode, other);
+  assert.throws(() => box.removeChild(c2), /not a child/);
+  other.removeChild(c2);
+  assert.equal(c2.parentNode, null);
+
+  // 7. Bidirectional className <-> classList <-> setAttribute('class')
+  const cl = makeClassList(['a']);
+  assert.equal(cl.toggle('b'), true);
+  assert.equal(cl.toggle('b'), false);
+  box.className = 'alpha beta';
+  assert.equal(box.classList.contains('alpha'), true);
+  assert.equal(box.attrs.class, 'alpha beta');
+  box.classList.add('gamma');
+  assert.equal(box.className, 'alpha beta gamma');
+  box.setAttribute('class', 'only');
+  assert.equal(box.classList.contains('only'), true);
+  assert.equal(box.classList.contains('alpha'), false);
+
+  // 8. Configurable textContent / innerHTML clearing
+  box.textContent = 'wiped';
+  assert.equal(box.children.length, 0);
+  const esprsDom = createDocumentWindowMock({ textContentClearMode: 'empty', innerHTMLClearMode: 'any' });
+  const keepChildBox = esprsDom.document.createElement('div');
+  keepChildBox.appendChild(esprsDom.document.createElement('span'));
+  keepChildBox.textContent = 'non-empty';
+  assert.equal(keepChildBox.children.length, 1);
+  keepChildBox.textContent = '';
+  assert.equal(keepChildBox.children.length, 0);
+
+  // 9 & 10. Surface props + syncDispatch vs async dispatch
+  const inp = dom.document.createElement('input');
+  assert.equal(inp.type, 'text');
+  inp.checked = true;
+  inp.open = true;
+  inp.selected = true;
+  inp.focus();
+  inp.select();
+  const asyncEvents = [];
+  inp.addEventListener('change', (e) => asyncEvents.push([1, e.target === inp, e.currentTarget === inp]));
+  const fn2 = () => asyncEvents.push([2]);
+  inp.addEventListener('change', fn2);
+  inp.removeEventListener('change', fn2);
+  await inp.dispatch('change');
+  assert.deepEqual(asyncEvents, [[1, true, true]]);
+
+  const syncDom = createDocumentWindowMock({ syncDispatch: true });
+  const syncEl = syncDom.getEl('sync-btn');
+  const syncOrder = [];
+  syncEl.addEventListener('click', () => syncOrder.push('first'));
+  syncEl.addEventListener('click', () => syncOrder.push('second'));
+  syncEl.dispatch('click');
+  assert.deepEqual(syncOrder, ['first', 'second']);
+
+  // 11. querySelector & style.setProperty/removeProperty
+  const host = dom.getEl('host');
+  const qChild = dom.document.createElement('button');
+  qChild.id = 'target-btn';
+  qChild.classList.add('primary');
+  qChild.dataset.role = 'confirm';
+  qChild.setAttribute('data-readonly', 'true');
+  host.appendChild(qChild);
+  assert.equal(dom.document.querySelector('#host'), host);
+  assert.equal(host.querySelector('.primary'), qChild);
+  assert.equal(host.querySelector('#target-btn'), qChild);
+  assert.equal(host.querySelector('BUTTON'), qChild);
+  assert.equal(host.querySelector('[data-role="confirm"]'), qChild);
+  assert.equal(host.querySelector('[data-readonly="true"]'), qChild);
+
+  qChild.style.setProperty('--agy-arm-ms', '1500ms');
+  assert.equal(qChild.style['--agy-arm-ms'], '1500ms');
+  assert.equal(qChild.style.getPropertyValue('--agy-arm-ms'), '1500ms');
+  qChild.style.removeProperty('--agy-arm-ms');
+  assert.equal(qChild.style.getPropertyValue('--agy-arm-ms'), '');
     },
   },
   {
@@ -850,7 +1208,7 @@ const jsUnitCases = [
           },
         },
       };
-      const okRes = await apiPost('/api/state', { seq: 1 }, undefined, sidecarEnv);
+      const okRes = await apiPostJson('/api/state', { seq: 1 }, undefined, sidecarEnv);
       assert.deepEqual(okRes, { ok: true, items: [1] });
       assert.equal(calls[0].via, 'sidecar');
       assert.equal(calls[0].opts.method, 'POST');
@@ -871,7 +1229,7 @@ const jsUnitCases = [
       const ac = new AbortController();
       await apiPostJson('/api/direct-signal', { a: 1 }, ac.signal, fetchEnv);
       assert.equal(calls[2].opts.signal, ac.signal);
-      await apiPost('/api/opts-signal', { b: 2 }, { signal: ac.signal }, fetchEnv);
+      await apiPostJson('/api/opts-signal', { b: 2 }, { signal: ac.signal }, fetchEnv);
       assert.equal(calls[3].opts.signal, ac.signal);
 
       // Structured error metadata attachment on !res.ok
@@ -917,7 +1275,7 @@ const jsUnitCases = [
         }),
       };
       await assert.rejects(
-        () => apiPost('/api/action', {}, {}, okFalseEnv),
+        () => apiPostJson('/api/action', {}, {}, okFalseEnv),
         (err) => err.message === 'Port leased' && err.httpStatus === 200 && err.code === 'LEASED'
       );
       const rawOkFalse = await apiJson(
@@ -942,7 +1300,7 @@ const jsUnitCases = [
         () => apiPostJson('/api/bad', {}, undefined, badJson200Env),
         (err) => err.message === 'HTTP 200' && err.httpStatus === 200
       );
-      const recovered = await apiPost('/api/malformed-ok', {}, { allowMalformedJson: true }, badJson200Env);
+      const recovered = await apiPostJson('/api/malformed-ok', {}, { allowMalformedJson: true }, badJson200Env);
       assert.deepEqual(recovered, {});
 
       const badJson500Env = {
@@ -956,7 +1314,7 @@ const jsUnitCases = [
         }),
       };
       await assert.rejects(
-        () => apiPost('/api/malformed-err', {}, { allowMalformedJson: true }, badJson500Env),
+        () => apiPostJson('/api/malformed-err', {}, { allowMalformedJson: true }, badJson500Env),
         (err) => err.message === 'HTTP 502' && err.httpStatus === 502
       );
     },
@@ -1059,7 +1417,6 @@ const jsUnitCases = [
       const domB = createMockDom({ bgVar: '', probeColor: 'rgb(250, 250, 250)' });
       const obsA = observeThemeScheme(domA.env);
       assert.ok(obsA);
-      assert.equal(initThemeSync, observeThemeScheme);
       assert.equal(domA.root.dataset.theme, 'dark');
       assert.equal(domA.createdProbes.length, 1);
 
@@ -2301,7 +2658,7 @@ const jsUnitCases = [
     },
   },
   {
-    name: 'sidecarBootstrap: registerClassicUiRoutes prepends themeTokens.css, hides /shared/ route, and combines CSS mtime',
+    name: 'sidecarBootstrap: registerClassicUiRoutes prepends themeTokens.css, appends components.css, hides /shared/ route, and combines CSS mtime',
     fn: () => {
       const tmpRoot = makeTempDir('pc_ui_tokens_');
       try {
@@ -2319,10 +2676,13 @@ const jsUnitCases = [
           'utf8'
         );
         const cssPath = path.join(webRoot, 'styles.css');
-        fs.writeFileSync(cssPath, '.panel { color: var(--agy-fg); }\n', 'utf8');
+        // Deliberately omit trailing newline to verify clean newline join before componentsCss
+        fs.writeFileSync(cssPath, '.panel { color: var(--agy-fg); }', 'utf8');
         const tokensPath = path.join(sharedUiDir, 'themeTokens.css');
         // Deliberately omit trailing newline to verify clean newline join before pluginCss
         fs.writeFileSync(tokensPath, ':root { --agy-fg: #1d1f21; }', 'utf8');
+        const componentsPath = path.join(sharedUiDir, 'components.css');
+        fs.writeFileSync(componentsPath, '.agy-toast { position: fixed; }\n', 'utf8');
 
         const pageHandlers = new Map();
         const apiHandlers = new Map();
@@ -2345,28 +2705,30 @@ const jsUnitCases = [
           bootAssetVersion: 'bootfallback',
         });
 
-        // No /shared/ui/themeTokens.css or /shared/* route exposed
+        // No /shared/ui/themeTokens.css, /shared/ui/components.css, or /shared/* route exposed
         assert.equal(apiHandlers.has('GET:/shared/ui/themeTokens.css'), false);
+        assert.equal(apiHandlers.has('GET:/shared/ui/components.css'), false);
         assert.equal(pageHandlers.has('/shared/ui/themeTokens.css'), false);
         assert.equal(
           [...apiHandlers.keys(), ...pageHandlers.keys()].some((k) => k.includes('/shared/')),
           false
         );
 
-        // GET /styles.css prepends themeTokens.css ahead of webRoot/styles.css
+        // GET /styles.css prepends themeTokens.css ahead of webRoot/styles.css and appends components.css after
         const cssRes = apiHandlers.get('GET:/styles.css')();
         assert.equal(cssRes.contentType, 'text/css; charset=utf-8');
         assert.deepEqual(cssRes.headers, { 'Cache-Control': 'no-store' });
         assert.equal(
           cssRes.body,
-          ':root { --agy-fg: #1d1f21; }\n.panel { color: var(--agy-fg); }\n'
+          ':root { --agy-fg: #1d1f21; }\n.panel { color: var(--agy-fg); }\n.agy-toast { position: fixed; }\n'
         );
 
-        // Combined mtime version changes when either styles.css or themeTokens.css mtime changes
+        // Combined 3-part mtime version changes when styles.css, themeTokens.css, or components.css mtime changes
         const expectedStylesVer = Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36);
         const expectedTokensVer = Math.trunc(fs.statSync(tokensPath).mtimeMs).toString(36);
+        const expectedComponentsVer = Math.trunc(fs.statSync(componentsPath).mtimeMs).toString(36);
         const v1 = reg.getAssetVersion('styles.css');
-        assert.equal(v1, `${expectedStylesVer}-${expectedTokensVer}`);
+        assert.equal(v1, `${expectedStylesVer}-${expectedTokensVer}-${expectedComponentsVer}`);
         assert.ok(pageHandlers.get('/')().body.includes(`href="/styles.css?v=${v1}"`));
 
         const bumpedCss = new Date(Date.now() + 10_000);
@@ -2378,17 +2740,31 @@ const jsUnitCases = [
         fs.utimesSync(tokensPath, bumpedTokens, bumpedTokens);
         const v3 = reg.getAssetVersion('styles.css');
         assert.notEqual(v3, v2);
-        assert.ok(pageHandlers.get('/')().body.includes(`href="/styles.css?v=${v3}"`));
 
-        // Missing webRoot/styles.css falls back to bootAssetVersion even while themeTokens.css exists
+        const bumpedComponents = new Date(Date.now() + 40_000);
+        fs.utimesSync(componentsPath, bumpedComponents, bumpedComponents);
+        const v4 = reg.getAssetVersion('styles.css');
+        assert.notEqual(v4, v3);
+        assert.ok(pageHandlers.get('/')().body.includes(`href="/styles.css?v=${v4}"`));
+
+        // Missing webRoot/styles.css falls back to bootAssetVersion even while shared CSS exists
         fs.unlinkSync(cssPath);
         assert.equal(reg.getAssetVersion('styles.css'), 'bootfallback');
 
-        // Restore styles.css and remove themeTokens.css -> falls back cleanly to primaryVer only
+        // Restore styles.css and remove components.css -> omits missing components.css cleanly
         fs.writeFileSync(cssPath, '.panel { color: #222; }\n', 'utf8');
+        fs.unlinkSync(componentsPath);
+        const restoredStylesVer = Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36);
+        const curTokensVer = Math.trunc(fs.statSync(tokensPath).mtimeMs).toString(36);
+        assert.equal(reg.getAssetVersion('styles.css'), `${restoredStylesVer}-${curTokensVer}`);
+        assert.equal(
+          apiHandlers.get('GET:/styles.css')().body,
+          ':root { --agy-fg: #1d1f21; }\n.panel { color: #222; }\n'
+        );
+
+        // Remove themeTokens.css too -> falls back cleanly to primaryVer only
         fs.unlinkSync(tokensPath);
-        const singleVer = Math.trunc(fs.statSync(cssPath).mtimeMs).toString(36);
-        assert.equal(reg.getAssetVersion('styles.css'), singleVer);
+        assert.equal(reg.getAssetVersion('styles.css'), restoredStylesVer);
         assert.equal(apiHandlers.get('GET:/styles.css')().body, '.panel { color: #222; }\n');
 
         // Falsy sharedUiDir (null and '') never throws ERR_INVALID_ARG_TYPE and serves pluginCss directly
@@ -2406,7 +2782,7 @@ const jsUnitCases = [
               bootAssetVersion: 'bootfallback',
             }
           );
-          assert.equal(falsyReg.getAssetVersion('styles.css'), singleVer);
+          assert.equal(falsyReg.getAssetVersion('styles.css'), restoredStylesVer);
           assert.equal(falsyApi.get('GET:/styles.css')().body, '.panel { color: #222; }\n');
         }
       } finally {

@@ -45,7 +45,11 @@ $_slocResolversPath = Join-Path $PSScriptRoot 'TestCliResolvers.ps1'
 if ([System.IO.File]::Exists($_slocResolversPath)) {
     . $_slocResolversPath
 }
-Remove-Variable -Name _slocSharedRoot, _slocFileAtomicPath, _slocResolversPath -ErrorAction SilentlyContinue
+$_slocProcessCapturePath = Join-Path $PSScriptRoot 'ProcessCapture.ps1'
+if ([System.IO.File]::Exists($_slocProcessCapturePath)) {
+    . $_slocProcessCapturePath
+}
+Remove-Variable -Name _slocSharedRoot, _slocFileAtomicPath, _slocResolversPath, _slocProcessCapturePath -ErrorAction SilentlyContinue
 
 $script:SlocUtf8NoBomStrict = New-Object System.Text.UTF8Encoding($false, $true)
 $script:SlocUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -64,35 +68,13 @@ function Get-GitRemoteRepoStem {
         return ''
     }
 
-    $gitArgs = if (Test-Path -LiteralPath 'Function:\Join-NativeCommandArgs') {
-        Join-NativeCommandArgs -Arguments @('-C', $RootPath, 'config', '--get', 'remote.origin.url')
-    }
-    else {
-        "-C `"$RootPath`" config --get remote.origin.url"
-    }
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $gitCmd.Source
-    $psi.Arguments = $gitArgs
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = $script:SlocUtf8NoBom
-    $psi.StandardErrorEncoding = $script:SlocUtf8NoBom
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
     try {
-        if (-not $proc.Start()) {
-            return ''
-        }
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        $rawUrl = $outTask.Result
-        [void]$errTask.Result
-        if ($proc.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rawUrl)) {
+        $res = Invoke-AgyCapturedProcess `
+            -FilePath $gitCmd.Source `
+            -Arguments @('-C', $RootPath, 'config', '--get', 'remote.origin.url') `
+            -OutputEncoding $script:SlocUtf8NoBom
+        $rawUrl = $res.Stdout
+        if ($res.TimedOut -or $res.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($rawUrl)) {
             return ''
         }
         $cleanUrl = $rawUrl.Trim().TrimEnd('/')
@@ -107,9 +89,6 @@ function Get-GitRemoteRepoStem {
     }
     catch {
         return ''
-    }
-    finally {
-        try { $proc.Dispose() } catch {}
     }
 }
 
@@ -446,43 +425,14 @@ function Get-RepoTrackedAndUntrackedFiles {
             throw "Git checkout detected at '$RootPath', but git executable was not found."
         }
 
-        $lsArgs = if (Test-Path -LiteralPath 'Function:\Join-NativeCommandArgs') {
-            Join-NativeCommandArgs -Arguments @('-C', $RootPath, '-c', 'core.quotePath=false', 'ls-files', '--cached', '--others', '--exclude-standard')
+        $lsRes = Invoke-AgyCapturedProcess `
+            -FilePath $gitCmd.Source `
+            -Arguments @('-C', $RootPath, '-c', 'core.quotePath=false', 'ls-files', '--cached', '--others', '--exclude-standard') `
+            -OutputEncoding $script:SlocUtf8NoBom
+        if ($lsRes.TimedOut -or $lsRes.ExitCode -ne 0) {
+            throw "git ls-files failed (exit $($lsRes.ExitCode)): $($lsRes.Stderr)"
         }
-        else {
-            "-C `"$RootPath`" -c core.quotePath=false ls-files --cached --others --exclude-standard"
-        }
-
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $gitCmd.Source
-        $psi.Arguments = $lsArgs
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = $script:SlocUtf8NoBom
-        $psi.StandardErrorEncoding = $script:SlocUtf8NoBom
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $stdOut = ''
-        $stdErr = ''
-        try {
-            if (-not $proc.Start()) {
-                throw "Failed starting git ls-files for '$RootPath'."
-            }
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
-            $proc.WaitForExit()
-            $stdOut = $outTask.Result
-            $stdErr = $errTask.Result
-            if ($proc.ExitCode -ne 0) {
-                throw "git ls-files failed (exit $($proc.ExitCode)): $stdErr"
-            }
-        }
-        finally {
-            try { $proc.Dispose() } catch {}
-        }
+        $stdOut = $lsRes.Stdout
 
         foreach ($rawLine in ($stdOut -split "`r?`n")) {
             $rel = ($rawLine.Trim() -replace '\\', '/').TrimStart('/')
@@ -1166,35 +1116,14 @@ sys.stdout.write(json.dumps(out))
 
     $payloadJson = ConvertTo-Json -InputObject @($FullPaths) -Compress
     $pyB64 = [System.Convert]::ToBase64String($script:SlocUtf8NoBom.GetBytes($pyScript))
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $PythonExe
-    $psi.Arguments = "-B -c `"import base64; exec(base64.b64decode('$pyB64').decode('utf-8'))`""
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = $script:SlocUtf8NoBom
-    $psi.StandardErrorEncoding = $script:SlocUtf8NoBom
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
     try {
-        if (-not $proc.Start()) {
-            return $results
-        }
-        $stdinBytes = $script:SlocUtf8NoBom.GetBytes($payloadJson)
-        if ($stdinBytes.Length -gt 0) {
-            $proc.StandardInput.BaseStream.Write($stdinBytes, 0, $stdinBytes.Length)
-            $proc.StandardInput.BaseStream.Flush()
-        }
-        $proc.StandardInput.Close()
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        $stdOut = $outTask.Result
-        [void]$errTask.Result
-        if ($proc.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($stdOut)) {
+        $pyRes = Invoke-AgyCapturedProcess `
+            -FilePath $PythonExe `
+            -Arguments @('-B', '-c', "import base64; exec(base64.b64decode('$pyB64').decode('utf-8'))") `
+            -StdIn $payloadJson `
+            -OutputEncoding $script:SlocUtf8NoBom
+        $stdOut = $pyRes.Stdout
+        if ($pyRes.TimedOut -or $pyRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($stdOut)) {
             return $results
         }
         $parsed = $stdOut | ConvertFrom-Json
@@ -1206,9 +1135,6 @@ sys.stdout.write(json.dumps(out))
     }
     catch {
         return @{}
-    }
-    finally {
-        try { $proc.Dispose() } catch {}
     }
 
     return $results

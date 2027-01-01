@@ -6,7 +6,6 @@ from .data_dir import (
     read_crb_ram_root,
     resolve_crb_data_dir,
     resolve_own_sidecar_data_dir,
-    sanitize_crb_user_key,
     validate_root_subfolder,
 )
 
@@ -16,6 +15,5 @@ __all__ = [
     "read_crb_ram_root",
     "resolve_crb_data_dir",
     "resolve_own_sidecar_data_dir",
-    "sanitize_crb_user_key",
     "validate_root_subfolder",
 ]

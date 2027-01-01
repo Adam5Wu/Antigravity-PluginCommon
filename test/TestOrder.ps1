@@ -6,27 +6,13 @@
 
 Set-StrictMode -Version Latest
 
-function Get-OrderCasePropertyValue {
-    param(
-        [AllowNull()][object]$Object,
-        [Parameter(Mandatory = $true)][string]$Name,
-        [AllowNull()][object]$DefaultValue = $null
-    )
-
-    if ($null -eq $Object) {
-        return $DefaultValue
+if (-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) {
+    $_agyPsPrimitivesPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'ps\PsPrimitives.ps1'
+    if (-not [System.IO.File]::Exists($_agyPsPrimitivesPath)) {
+        throw "Required shared PsPrimitives helper not found: '$_agyPsPrimitivesPath'."
     }
-    if ($Object -is [System.Collections.IDictionary]) {
-        if ($Object.Contains($Name)) {
-            return $Object[$Name]
-        }
-        return $DefaultValue
-    }
-    $prop = $Object.PSObject.Properties[$Name]
-    if ($null -ne $prop) {
-        return $prop.Value
-    }
-    return $DefaultValue
+    . $_agyPsPrimitivesPath
+    Remove-Variable -Name _agyPsPrimitivesPath -ErrorAction SilentlyContinue
 }
 
 function New-AgyTestCryptoPositiveInt32 {
@@ -238,11 +224,11 @@ function Invoke-OrderedTestCases {
             & $caseItem
         }
         else {
-            $body = Get-OrderCasePropertyValue $caseItem 'Body' $null
-            if ($null -eq $body) { $body = Get-OrderCasePropertyValue $caseItem 'ScriptBlock' $null }
-            if ($null -eq $body) { $body = Get-OrderCasePropertyValue $caseItem 'Action' $null }
+            $body = Get-AgyPropertyValue $caseItem 'Body' $null
+            if ($null -eq $body) { $body = Get-AgyPropertyValue $caseItem 'ScriptBlock' $null }
+            if ($null -eq $body) { $body = Get-AgyPropertyValue $caseItem 'Action' $null }
             if ($null -eq $body -or (-not ($body -is [scriptblock]))) {
-                $caseName = [string](Get-OrderCasePropertyValue $caseItem 'Name' '<unnamed>')
+                $caseName = [string](Get-AgyPropertyValue $caseItem 'Name' '<unnamed>')
                 throw "Test case '$caseName' does not define a Body scriptblock."
             }
             & $body

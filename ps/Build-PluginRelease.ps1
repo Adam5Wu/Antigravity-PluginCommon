@@ -52,13 +52,7 @@ param(
     [string]$ExtraAssetsScript = '',
 
     [Parameter(Mandatory = $false)]
-    [hashtable]$ExtraAssetsArgs = @{},
-
-    [Parameter(Mandatory = $false)]
-    [string[]]$SharedInclude = @(),
-
-    [Parameter(Mandatory = $false)]
-    [switch]$SkipVersionCheck
+    [string[]]$SharedInclude = @()
 )
 
 Set-StrictMode -Version Latest
@@ -93,19 +87,17 @@ else {
     throw "plugin.json must define 'id' or 'name'."
 }
 
-if (-not $SkipVersionCheck) {
-    $pluginVer = [string]$pluginJson.version
-    if ($pluginVer -ne $tagVersion) {
-        throw "Version mismatch: plugin.json.version='$pluginVer', expected '$tagVersion' for tag '$TagName'."
-    }
+$pluginVer = [string]$pluginJson.version
+if ($pluginVer -ne $tagVersion) {
+    throw "Version mismatch: plugin.json.version='$pluginVer', expected '$tagVersion' for tag '$TagName'."
+}
 
-    $sidecarsDir = Join-Path $resolvedRepoRoot 'sidecars'
-    if ([System.IO.Directory]::Exists($sidecarsDir)) {
-        foreach ($pkgFile in @(Get-ChildItem -LiteralPath $sidecarsDir -Filter 'package.json' -Recurse -File -ErrorAction SilentlyContinue)) {
-            $pkgJson = ([System.IO.File]::ReadAllText($pkgFile.FullName, $utf8Strict)) | ConvertFrom-Json
-            if ([string]$pkgJson.version -ne $tagVersion) {
-                throw "Version mismatch: '$($pkgFile.FullName)' version='$($pkgJson.version)', expected '$tagVersion'."
-            }
+$sidecarsDir = Join-Path $resolvedRepoRoot 'sidecars'
+if ([System.IO.Directory]::Exists($sidecarsDir)) {
+    foreach ($pkgFile in @(Get-ChildItem -LiteralPath $sidecarsDir -Filter 'package.json' -Recurse -File -ErrorAction SilentlyContinue)) {
+        $pkgJson = ([System.IO.File]::ReadAllText($pkgFile.FullName, $utf8Strict)) | ConvertFrom-Json
+        if ([string]$pkgJson.version -ne $tagVersion) {
+            throw "Version mismatch: '$($pkgFile.FullName)' version='$($pkgJson.version)', expected '$tagVersion'."
         }
     }
 }
@@ -166,6 +158,7 @@ function Test-SharedRuntimeRelPath {
     if ($RelInSharedForward -ieq 'ps/FileAtomic.ps1') { return $true }
     if ($RelInSharedForward -ieq 'ps/ProcessLiveness.ps1') { return $true }
     if ($RelInSharedForward -ieq 'ps/Mirror-PluginFiles.ps1') { return $true }
+    if ($RelInSharedForward -ieq 'ps/PsPrimitives.ps1') { return $true }
     if ($RelInSharedForward -ilike 'js/*.mjs') { return $true }
     if ($RelInSharedForward -ilike 'ui/*.js') { return $true }
     if ($RelInSharedForward -ilike 'ui/*.css') { return $true }
@@ -312,12 +305,8 @@ try {
         if (-not [System.IO.File]::Exists($extraPath)) {
             throw "ExtraAssetsScript not found: $extraPath"
         }
-        $extraInvokeParams = @{ OutputDir = $outFull }
-        foreach ($ek in $ExtraAssetsArgs.Keys) {
-            $extraInvokeParams[$ek] = $ExtraAssetsArgs[$ek]
-        }
         $global:LASTEXITCODE = 0
-        & $extraPath @extraInvokeParams
+        & $extraPath -OutputDir $outFull
         if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
             throw "ExtraAssetsScript '$extraPath' exited with code $LASTEXITCODE."
         }

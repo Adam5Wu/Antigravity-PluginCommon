@@ -26,7 +26,6 @@ function Assert-SafePluginRoot {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [Alias('TargetDir')]
         [string]$PluginRoot,
 
         [Parameter(Mandatory = $false)]
@@ -650,29 +649,13 @@ function Test-PluginRegisteredLayout {
     return $valid
 }
 
-function Write-TextAtomicUtf8NoBom {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [Parameter(Mandatory = $true)]
-        [AllowEmptyString()]
-        [string]$Content
-    )
-
-    Write-FileAtomicUtf8 -Path $Path -Content $Content -EnsureParentDir
-}
-
 function Write-RegisteredSidecarManifest {
     [CmdletBinding(PositionalBinding = $false)]
     param(
         [Parameter(Mandatory = $true)]
-        [Alias('SourceManifestPath')]
         [string]$SourcePath,
 
         [Parameter(Mandatory = $true)]
-        [Alias('DestManifestPath')]
         [string]$DestPath,
 
         [Parameter(Mandatory = $true)]
@@ -784,9 +767,553 @@ function Write-RegisteredSidecarManifest {
     }
 
     $jsonOut = ($ordered | ConvertTo-Json -Depth $JsonDepth) + "`n"
-    Write-TextAtomicUtf8NoBom -Path $DestPath -Content $jsonOut
+    Write-FileAtomicUtf8 -Path $DestPath -Content $jsonOut -EnsureParentDir
 
     if ($PassThru) {
         return $ordered
     }
+}
+
+function Invoke-AgyPluginRegistration {
+    [CmdletBinding(PositionalBinding = $false)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PluginRoot,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PluginId,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SidecarManifestRelPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SidecarEntryRelPath,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$BaseBundleFiles = @('plugin.json', 'LICENSE', 'assets\logo.svg'),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$OptionalFiles = @('README.md', 'CHANGELOG.md'),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraBundleFiles = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$MirrorDirs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [bool]$HasToolsDir = $true,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$LinkToolsDir = $true,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$LinkSharedDir = $false,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraSharedJs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraSharedPs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraSharedPy = @(),
+
+        [Parameter(Mandatory = $false)]
+        [switch]$IncludeSharedLicense,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$PreserveSidecarPatterns = @('runtime.json', '*.log'),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$PruneDestRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RequiredSourceGlobs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExtraSidecarArgs = @(),
+
+        [Parameter(Mandatory = $false)]
+        [hashtable]$SetEnv = @{},
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RemoveEnvKeys = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RemoveEnvPrefixes = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string]$SyncTimestampEnvVar = '',
+
+        [Parameter(Mandatory = $false)]
+        [ValidateRange(2, 32)]
+        [int]$JsonDepth = 8,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExcludeToolsNames = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExcludeToolsRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ExcludeSidecarRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$RequiredRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$LinkRequiredRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$ForbiddenRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$LinkForbiddenRelPaths = @(),
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [scriptblock]$BeforeSync = $null,
+
+        [Parameter(Mandatory = $false)]
+        [AllowNull()]
+        [scriptblock]$AfterSync = $null,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$LinkSource,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Force
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PluginRoot)) {
+        throw 'PluginRoot must not be empty.'
+    }
+
+    $srcRoot = [System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\', '/')
+    $regDir = [System.IO.Path]::GetFullPath($PluginRoot).TrimEnd('\', '/')
+
+    if ($srcRoot.Equals($regDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "Repository is already located at '$regDir'; skipping bundle copy." -ForegroundColor Green
+        return
+    }
+
+    $normManifestRel = ($SidecarManifestRelPath -replace '/', '\').Trim('\')
+    $normEntryRel = ($SidecarEntryRelPath -replace '/', '\').Trim('\')
+    $sidecarDirRel = Split-Path -Parent $normManifestRel
+    $sidecarManifestLeaf = Split-Path -Leaf $normManifestRel
+    if ([string]::IsNullOrWhiteSpace($sidecarDirRel) -or [string]::IsNullOrWhiteSpace($sidecarManifestLeaf)) {
+        throw "Invalid SidecarManifestRelPath: '$SidecarManifestRelPath'"
+    }
+
+    $entryPrefix = $sidecarDirRel + '\'
+    $sidecarEntryRelative = if ($normEntryRel.StartsWith($entryPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $normEntryRel.Substring($entryPrefix.Length)
+    }
+    else {
+        Split-Path -Leaf $normEntryRel
+    }
+
+    $sharedFiles = New-Object 'System.Collections.Generic.List[string]'
+    $sharedSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $addSharedFile = {
+        param([string]$RelPath)
+        $norm = ($RelPath -replace '/', '\').Trim('\')
+        if ([string]::IsNullOrWhiteSpace($norm)) { return }
+        if ($norm -ieq 'shared\ps\Mirror-PluginFiles.ps1') { return }
+        if ($sharedSeen.Add($norm)) {
+            $sharedFiles.Add($norm)
+        }
+    }
+
+    foreach ($defRel in @(
+        'shared\js\sidecarBootstrap.mjs',
+        'shared\js\dataDir.mjs',
+        'shared\js\fsAtomic.mjs',
+        'shared\js\classicUiBundle.mjs',
+        'shared\ui\sidecarClient.js',
+        'shared\ui\themeSync.js',
+        'shared\ui\themeTokens.css',
+        'shared\ui\twoClickArm.js',
+        'shared\ui\toast.js',
+        'shared\ui\components.css'
+    )) {
+        & $addSharedFile $defRel
+    }
+    foreach ($jsItem in @($ExtraSharedJs)) {
+        if ([string]::IsNullOrWhiteSpace($jsItem)) { continue }
+        $clean = ($jsItem -replace '/', '\').Trim('\')
+        if ($clean -notmatch '^shared\\') {
+            $clean = if ($clean -match '^js\\') { "shared\$clean" } else { "shared\js\$clean" }
+        }
+        & $addSharedFile $clean
+    }
+    foreach ($psItem in @($ExtraSharedPs)) {
+        if ([string]::IsNullOrWhiteSpace($psItem)) { continue }
+        $clean = ($psItem -replace '/', '\').Trim('\')
+        if ($clean -notmatch '^shared\\') {
+            $clean = if ($clean -match '^ps\\') { "shared\$clean" } else { "shared\ps\$clean" }
+        }
+        & $addSharedFile $clean
+    }
+    foreach ($pyItem in @($ExtraSharedPy)) {
+        if ([string]::IsNullOrWhiteSpace($pyItem)) { continue }
+        $clean = ($pyItem -replace '/', '\').Trim('\')
+        if ($clean -notmatch '^shared\\') {
+            $clean = if ($clean -match '^py\\') { "shared\$clean" } else { "shared\py\$clean" }
+        }
+        & $addSharedFile $clean
+    }
+
+    $requiredSrc = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($bf in @($BaseBundleFiles)) {
+        if (-not [string]::IsNullOrWhiteSpace($bf)) {
+            $requiredSrc.Add((($bf -replace '/', '\').Trim('\')))
+        }
+    }
+    $requiredSrc.Add($normManifestRel)
+    $requiredSrc.Add($normEntryRel)
+    if (-not $LinkSource) {
+        foreach ($ef in @($ExtraBundleFiles)) {
+            if (-not [string]::IsNullOrWhiteSpace($ef)) {
+                $requiredSrc.Add((($ef -replace '/', '\').Trim('\')))
+            }
+        }
+        foreach ($sf in $sharedFiles) {
+            $requiredSrc.Add($sf)
+        }
+    }
+
+    foreach ($req in $requiredSrc) {
+        $fullReq = Join-Path $srcRoot $req
+        if (-not [System.IO.File]::Exists($fullReq)) {
+            throw "Required plugin source file not found: $fullReq"
+        }
+    }
+
+    foreach ($globRaw in @($RequiredSourceGlobs)) {
+        if ([string]::IsNullOrWhiteSpace($globRaw)) { continue }
+        $globNorm = ($globRaw -replace '/', '\').Trim('\')
+        $globDirRel = Split-Path -Parent $globNorm
+        $globPattern = Split-Path -Leaf $globNorm
+        $globDirFull = if ([string]::IsNullOrWhiteSpace($globDirRel)) { $srcRoot } else { Join-Path $srcRoot $globDirRel }
+        if (-not [System.IO.Directory]::Exists($globDirFull)) {
+            throw "Required source directory not found for glob '$globRaw': $globDirFull"
+        }
+        $matchesFound = @(Get-ChildItem -LiteralPath $globDirFull -Filter $globPattern -File -ErrorAction SilentlyContinue)
+        if ($matchesFound.Count -eq 0) {
+            throw "No source files matching required glob '$globRaw' found in '$globDirFull'."
+        }
+    }
+
+    Assert-SafePluginRoot -PluginRoot $regDir -ExpectedPluginId $PluginId -AllowForce:$Force
+
+    if (-not [System.IO.Directory]::Exists($regDir)) {
+        [void][System.IO.Directory]::CreateDirectory($regDir)
+    }
+
+    $hookCtx = [pscustomobject]@{
+        SourceRoot = $srcRoot
+        PluginRoot = $regDir
+        PluginId   = $PluginId
+        LinkSource = [bool]$LinkSource
+    }
+    if ($null -ne $BeforeSync) {
+        & $BeforeSync $hookCtx
+    }
+
+    foreach ($pruneRelRaw in @($PruneDestRelPaths)) {
+        if ([string]::IsNullOrWhiteSpace($pruneRelRaw)) { continue }
+        $pruneRel = ($pruneRelRaw -replace '/', '\').Trim('\')
+        $pruneFull = Join-Path $regDir $pruneRel
+        if (Test-Path -LiteralPath $pruneFull) {
+            Remove-DirectoryReparseSafe -Path $pruneFull
+        }
+    }
+
+    $optionalSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($optRaw in @($OptionalFiles)) {
+        if ([string]::IsNullOrWhiteSpace($optRaw)) { continue }
+        $optRel = ($optRaw -replace '/', '\').Trim('\')
+        [void]$optionalSet.Add($optRel)
+    }
+
+    foreach ($bfRaw in @($BaseBundleFiles)) {
+        if ([string]::IsNullOrWhiteSpace($bfRaw)) { continue }
+        $bfRel = ($bfRaw -replace '/', '\').Trim('\')
+        if ($optionalSet.Contains($bfRel)) { continue }
+        $srcFile = Join-Path $srcRoot $bfRel
+        $dstFile = Join-Path $regDir $bfRel
+        $dstParent = Split-Path -Parent $dstFile
+        if (-not [System.IO.Directory]::Exists($dstParent)) {
+            [void][System.IO.Directory]::CreateDirectory($dstParent)
+        }
+        [System.IO.File]::Copy($srcFile, $dstFile, $true)
+    }
+
+    foreach ($optRel in $optionalSet) {
+        $srcOpt = Join-Path $srcRoot $optRel
+        $dstOpt = Join-Path $regDir $optRel
+        if ([System.IO.File]::Exists($srcOpt)) {
+            $dstParent = Split-Path -Parent $dstOpt
+            if (-not [System.IO.Directory]::Exists($dstParent)) {
+                [void][System.IO.Directory]::CreateDirectory($dstParent)
+            }
+            [System.IO.File]::Copy($srcOpt, $dstOpt, $true)
+        }
+        elseif (Test-Path -LiteralPath $dstOpt) {
+            Remove-DirectoryReparseSafe -Path $dstOpt
+        }
+    }
+
+    $srcAssetsDir = Join-Path $srcRoot 'assets'
+    $destAssetsDir = Join-Path $regDir 'assets'
+    if ([System.IO.Directory]::Exists($srcAssetsDir)) {
+        $null = Sync-PluginMirror `
+            -SourceDir $srcAssetsDir `
+            -DestDir $destAssetsDir `
+            -ExcludePatterns @('*.pyc', '*.pyo', '*.png') `
+            -Prune
+    }
+    elseif (Test-Path -LiteralPath $destAssetsDir) {
+        Remove-DirectoryReparseSafe -Path $destAssetsDir
+    }
+
+    $srcDocsDir = Join-Path $srcRoot 'docs'
+    $destDocsDir = Join-Path $regDir 'docs'
+    $expectedDocs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ([System.IO.Directory]::Exists($srcDocsDir)) {
+        $docStack = New-Object 'System.Collections.Generic.Stack[System.IO.DirectoryInfo]'
+        $docStack.Push((New-Object System.IO.DirectoryInfo($srcDocsDir)))
+        while ($docStack.Count -gt 0) {
+            $cur = $docStack.Pop()
+            foreach ($sub in $cur.GetDirectories()) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (Test-ExcludedMirrorEntry -Name $sub.Name -ExcludeNames @('.git', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache')) { continue }
+                $docStack.Push($sub)
+            }
+            foreach ($df in $cur.GetFiles()) {
+                if ($df.Extension -ine '.md' -and $df.Extension -ine '.json') { continue }
+                $relDoc = $df.FullName.Substring($srcDocsDir.Length).TrimStart('\')
+                $dstDoc = Join-Path $destDocsDir $relDoc
+                $dstParent = Split-Path -Parent $dstDoc
+                if (-not [System.IO.Directory]::Exists($dstParent)) {
+                    [void][System.IO.Directory]::CreateDirectory($dstParent)
+                }
+                [System.IO.File]::Copy($df.FullName, $dstDoc, $true)
+                [void]$expectedDocs.Add($relDoc)
+            }
+        }
+    }
+    if ($expectedDocs.Count -gt 0) {
+        $null = Remove-StaleMirrorEntries -DestDir $destDocsDir -ExpectedRelPaths $expectedDocs -PreserveNames @() -PreservePatterns @()
+    }
+    elseif (Test-Path -LiteralPath $destDocsDir) {
+        Remove-DirectoryReparseSafe -Path $destDocsDir
+    }
+
+    $preserveNamesList = New-Object 'System.Collections.Generic.List[string]'
+    $preservePatternsList = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($pn in @('node_modules', '.git')) {
+        $preserveNamesList.Add($pn)
+    }
+    foreach ($pat in @($PreserveSidecarPatterns)) {
+        if ([string]::IsNullOrWhiteSpace($pat)) { continue }
+        if ($pat.Contains('*') -or $pat.Contains('?')) {
+            $preservePatternsList.Add($pat)
+        }
+        else {
+            $preserveNamesList.Add($pat)
+        }
+    }
+    $effPreserveNames = [string[]]$preserveNamesList.ToArray()
+    $effPreservePatterns = [string[]]$preservePatternsList.ToArray()
+
+    $srcToolsDir = Join-Path $srcRoot 'tools'
+    $destToolsDir = Join-Path $regDir 'tools'
+    $srcSharedDir = Join-Path $srcRoot 'shared'
+    $destSharedDir = Join-Path $regDir 'shared'
+    $srcSidecarDir = Join-Path $srcRoot $sidecarDirRel
+    $destSidecarDir = Join-Path $regDir $sidecarDirRel
+
+    if ($LinkSource) {
+        if ($HasToolsDir -and [System.IO.Directory]::Exists($srcToolsDir)) {
+            if ($LinkToolsDir) {
+                Remove-DirectoryReparseSafe -Path $destToolsDir
+                $null = New-Item -ItemType Junction -Path $destToolsDir -Target $srcToolsDir
+            }
+            else {
+                $toolsExcludeNames = @('.git', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache') + @($ExcludeToolsNames)
+                $null = Sync-PluginMirror `
+                    -SourceDir $srcToolsDir `
+                    -DestDir $destToolsDir `
+                    -ExcludeNames $toolsExcludeNames `
+                    -ExcludePatterns @('*.pyc', '*.pyo') `
+                    -ExcludeSourceRelPaths $ExcludeToolsRelPaths `
+                    -Prune
+            }
+        }
+
+        if ($LinkSharedDir) {
+            Remove-DirectoryReparseSafe -Path $destSharedDir
+            $null = New-Item -ItemType Junction -Path $destSharedDir -Target $srcSharedDir
+        }
+        elseif (Test-Path -LiteralPath $destSharedDir) {
+            Remove-DirectoryReparseSafe -Path $destSharedDir
+        }
+
+        foreach ($mdRaw in @($MirrorDirs)) {
+            if ([string]::IsNullOrWhiteSpace($mdRaw)) { continue }
+            $mdRel = ($mdRaw -replace '/', '\').Trim('\')
+            if ($mdRel -ieq 'assets' -or $mdRel -ieq 'docs' -or $mdRel -ieq 'shared' -or $mdRel.StartsWith('shared\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($mdRel -ieq $sidecarDirRel -or $mdRel.StartsWith(($sidecarDirRel + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($HasToolsDir -and ($mdRel -ieq 'tools' -or $mdRel.StartsWith('tools\', [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            $srcMd = Join-Path $srcRoot $mdRel
+            $dstMd = Join-Path $regDir $mdRel
+            if ([System.IO.Directory]::Exists($srcMd)) {
+                $null = Sync-PluginMirror `
+                    -SourceDir $srcMd `
+                    -DestDir $dstMd `
+                    -ExcludePatterns @('*.pyc', '*.pyo', '*.png') `
+                    -Prune
+            }
+        }
+
+        if (-not [System.IO.Directory]::Exists($destSidecarDir)) {
+            [void][System.IO.Directory]::CreateDirectory($destSidecarDir)
+        }
+        $keepSidecar = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        [void]$keepSidecar.Add($sidecarManifestLeaf)
+        $null = Remove-StaleMirrorEntries `
+            -DestDir $destSidecarDir `
+            -ExpectedRelPaths $keepSidecar `
+            -PreserveNames $effPreserveNames `
+            -PreservePatterns $effPreservePatterns
+
+        $normRootForward = $srcRoot -replace '\\', '/'
+        $normEntryForward = $normEntryRel -replace '\\', '/'
+        $sidecarArgs = @("$normRootForward/$normEntryForward") + @($ExtraSidecarArgs)
+        $targetDesc = "$normRootForward/$normEntryForward (linked)"
+    }
+    else {
+        if (Test-Path -LiteralPath $destSharedDir) {
+            $sharedItem = Get-Item -LiteralPath $destSharedDir -Force
+            if ((($sharedItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (-not $sharedItem.PSIsContainer)) {
+                Remove-DirectoryReparseSafe -Path $destSharedDir
+            }
+        }
+        if (-not [System.IO.Directory]::Exists($destSharedDir)) {
+            [void][System.IO.Directory]::CreateDirectory($destSharedDir)
+        }
+
+        $expectedSharedSub = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($sfRel in $sharedFiles) {
+            if ($sfRel -ieq 'shared\ps\Mirror-PluginFiles.ps1') { continue }
+            $srcSf = Join-Path $srcRoot $sfRel
+            $dstSf = Join-Path $regDir $sfRel
+            $dstParent = Split-Path -Parent $dstSf
+            if (-not [System.IO.Directory]::Exists($dstParent)) {
+                [void][System.IO.Directory]::CreateDirectory($dstParent)
+            }
+            [System.IO.File]::Copy($srcSf, $dstSf, $true)
+            [void]$expectedSharedSub.Add($sfRel.Substring(7))
+        }
+        if ($IncludeSharedLicense) {
+            $srcLic = Join-Path $srcSharedDir 'LICENSE'
+            if ([System.IO.File]::Exists($srcLic)) {
+                [System.IO.File]::Copy($srcLic, (Join-Path $destSharedDir 'LICENSE'), $true)
+                [void]$expectedSharedSub.Add('LICENSE')
+            }
+        }
+        $null = Remove-StaleMirrorEntries -DestDir $destSharedDir -ExpectedRelPaths $expectedSharedSub -PreserveNames @() -PreservePatterns @()
+
+        if ($HasToolsDir -and [System.IO.Directory]::Exists($srcToolsDir)) {
+            $toolsExcludeNames = @('.git', 'node_modules', '__pycache__', '.pytest_cache', '.ruff_cache') + @($ExcludeToolsNames)
+            $null = Sync-PluginMirror `
+                -SourceDir $srcToolsDir `
+                -DestDir $destToolsDir `
+                -ExcludeNames $toolsExcludeNames `
+                -ExcludePatterns @('*.pyc', '*.pyo') `
+                -ExcludeSourceRelPaths $ExcludeToolsRelPaths `
+                -Prune
+        }
+
+        $sidecarExcludes = New-Object 'System.Collections.Generic.List[string]'
+        $sidecarExcludes.Add($sidecarManifestLeaf)
+        foreach ($exSc in @($ExcludeSidecarRelPaths)) {
+            if (-not [string]::IsNullOrWhiteSpace($exSc)) {
+                $sidecarExcludes.Add((($exSc -replace '/', '\').Trim('\')))
+            }
+        }
+        $null = Sync-PluginMirror `
+            -SourceDir $srcSidecarDir `
+            -DestDir $destSidecarDir `
+            -ExcludeSourceRelPaths ([string[]]$sidecarExcludes.ToArray()) `
+            -PreserveDestRelPaths @($sidecarManifestLeaf) `
+            -PrunePreserveNames $effPreserveNames `
+            -PrunePreservePatterns $effPreservePatterns `
+            -Prune
+
+        foreach ($efRaw in @($ExtraBundleFiles)) {
+            if ([string]::IsNullOrWhiteSpace($efRaw)) { continue }
+            $efRel = ($efRaw -replace '/', '\').Trim('\')
+            if ($efRel.StartsWith(($sidecarDirRel + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($HasToolsDir -and $efRel.StartsWith('tools\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($efRel.StartsWith('shared\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $srcEf = Join-Path $srcRoot $efRel
+            $dstEf = Join-Path $regDir $efRel
+            $dstParent = Split-Path -Parent $dstEf
+            if (-not [System.IO.Directory]::Exists($dstParent)) {
+                [void][System.IO.Directory]::CreateDirectory($dstParent)
+            }
+            [System.IO.File]::Copy($srcEf, $dstEf, $true)
+        }
+
+        foreach ($mdRaw in @($MirrorDirs)) {
+            if ([string]::IsNullOrWhiteSpace($mdRaw)) { continue }
+            $mdRel = ($mdRaw -replace '/', '\').Trim('\')
+            if ($mdRel -ieq 'assets' -or $mdRel -ieq 'docs' -or $mdRel -ieq 'shared' -or $mdRel.StartsWith('shared\', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($mdRel -ieq $sidecarDirRel -or $mdRel.StartsWith(($sidecarDirRel + '\'), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($HasToolsDir -and ($mdRel -ieq 'tools' -or $mdRel.StartsWith('tools\', [System.StringComparison]::OrdinalIgnoreCase))) { continue }
+            $srcMd = Join-Path $srcRoot $mdRel
+            $dstMd = Join-Path $regDir $mdRel
+            if ([System.IO.Directory]::Exists($srcMd)) {
+                $null = Sync-PluginMirror `
+                    -SourceDir $srcMd `
+                    -DestDir $dstMd `
+                    -ExcludePatterns @('*.pyc', '*.pyo', '*.png') `
+                    -Prune
+            }
+        }
+
+        $sidecarArgs = @($sidecarEntryRelative) + @($ExtraSidecarArgs)
+        $targetDesc = (Join-Path $regDir $normEntryRel) + ' (self-contained)'
+    }
+
+    $null = Write-RegisteredSidecarManifest `
+        -SourcePath (Join-Path $srcRoot $normManifestRel) `
+        -DestPath (Join-Path $regDir $normManifestRel) `
+        -CommandArgs $sidecarArgs `
+        -SetEnv $SetEnv `
+        -RemoveEnvKeys $RemoveEnvKeys `
+        -RemoveEnvPrefixes $RemoveEnvPrefixes `
+        -SyncTimestampEnvVar $SyncTimestampEnvVar `
+        -JsonDepth $JsonDepth
+
+    if ($null -ne $AfterSync) {
+        & $AfterSync $hookCtx
+    }
+
+    $effRequired = if ($LinkSource) { $LinkRequiredRelPaths } else { $RequiredRelPaths }
+    $effForbidden = if ($LinkSource) { $LinkForbiddenRelPaths } else { $ForbiddenRelPaths }
+    $null = Test-PluginRegisteredLayout `
+        -PluginRoot $regDir `
+        -RequiredRelPaths $effRequired `
+        -ForbiddenRelPaths $effForbidden `
+        -ThrowOnFailure
+
+    Write-Host "Registered plugin '$PluginId' -> $targetDesc" -ForegroundColor Green
 }

@@ -65,5 +65,3 @@ export function apiPostJson(path, payload = {}, signalOrOptions = undefined, env
     env
   );
 }
-
-export const apiPost = apiPostJson;

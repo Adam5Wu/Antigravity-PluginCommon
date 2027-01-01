@@ -1,0 +1,169 @@
+/*
+ * Shared Antigravity Side Pane UI Components.
+ * Automatically appended into GET /styles.css after plugin styles by registerClassicUiRoutes().
+ */
+
+/* ---------- Two-Click Confirm Button & 3px Bottom Hairline ---------- */
+:where(.agy-confirm-btn) {
+  --agy-arm-color: var(--agy-error);
+  --agy-arm-fg: var(--agy-arm-color);
+  --agy-arm-bg: color-mix(in srgb, var(--agy-error) 12%, var(--agy-field));
+  --agy-arm-hover-bg: color-mix(in srgb, var(--agy-error) 18%, var(--agy-field));
+  --agy-cue-color: color-mix(in srgb, var(--agy-arm-color) 74%, transparent);
+}
+
+:where(.agy-confirm-btn[data-arm-tone="warning"]) {
+  --agy-arm-color: var(--agy-warning);
+  --agy-arm-fg: var(--agy-fg);
+  --agy-arm-bg: var(--zw-warning-bg, color-mix(in srgb, var(--agy-warning) 16%, var(--agy-field)));
+  --agy-arm-hover-bg: color-mix(in srgb, var(--agy-warning) 26%, transparent);
+  --agy-cue-color: color-mix(in srgb, var(--agy-arm-color) 80%, transparent);
+}
+
+.agy-confirm-btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.agy-confirm-btn:not(.armed):not([data-arm-cue="none"])::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(
+    225deg,
+    transparent 0px 2px,
+    var(--agy-cue-color) 2px 3.5px,
+    transparent 3.5px 5.5px,
+    var(--agy-cue-color) 5.5px 7px,
+    transparent 7px
+  );
+}
+
+.agy-confirm-btn.armed {
+  border-color: color-mix(in srgb, var(--agy-arm-color) 78%, transparent);
+  background: var(--agy-arm-bg);
+  color: var(--agy-arm-fg);
+  font-weight: 600;
+}
+
+.agy-confirm-btn.armed:hover:not(:disabled) {
+  border-color: var(--agy-arm-color);
+  background: var(--agy-arm-hover-bg);
+  color: var(--agy-arm-fg);
+}
+
+.agy-confirm-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 3px;
+  background: var(--agy-arm-color);
+  transform-origin: left center;
+  transform: scaleX(0);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.agy-confirm-btn.armed .agy-confirm-progress {
+  opacity: 1;
+  animation: agy-recede var(--agy-arm-ms, 1500ms) linear var(--agy-arm-delay, 0ms) forwards;
+}
+
+@keyframes agy-recede {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.agy-confirm-label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.agy-confirm-label::before,
+.agy-confirm-label::after {
+  font-weight: 600;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.agy-confirm-label::before {
+  content: attr(data-idle-label);
+}
+
+.agy-confirm-label::after {
+  content: attr(data-confirm-label);
+}
+
+.agy-confirm-btn .uac-shield {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------- Shared Fixed Floating Toast ---------- */
+.agy-toast {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 30;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--agy-border);
+  background: color-mix(in srgb, var(--agy-surface) 90%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--agy-fg);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(6px);
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s ease,
+    visibility 0s linear 0.2s;
+}
+
+:root[data-theme="dark"] .agy-toast {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+.agy-toast.visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    visibility 0s linear 0s;
+}
+
+.agy-toast.error {
+  border-color: color-mix(in srgb, var(--agy-error) 50%, var(--agy-border));
+  background: color-mix(in srgb, var(--agy-error) 14%, var(--agy-surface));
+  color: var(--agy-error);
+}

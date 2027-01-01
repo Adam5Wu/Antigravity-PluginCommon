@@ -69,36 +69,6 @@ def _sha256_key(seed: int, salt: str, name: str) -> bytes:
     return hashlib.sha256(payload).digest()
 
 
-def configure_unittest_order(
-    loader: unittest.TestLoader,
-    salt: str = "",
-    mode: str | None = None,
-    seed: int | None = None,
-) -> tuple[str, int]:
-    res_mode, res_seed = resolve_test_order() if (mode is None or seed is None) else (None, None)
-    eff_mode = _normalize_mode(mode) if mode is not None else res_mode
-    eff_seed = _parse_seed(seed) if seed is not None else res_seed
-    if eff_mode is None or eff_seed is None:
-        raise ValueError("Resolved test order mode and seed must not be None.")
-
-    if eff_mode == "canonical":
-        loader.sortTestMethodsUsing = lambda a, b: (a > b) - (a < b)
-    elif eff_mode == "reverse":
-        loader.sortTestMethodsUsing = lambda a, b: (b > a) - (b < a)
-    else:
-
-        def _shuffle_cmp(a: str, b: str) -> int:
-            ka = _sha256_key(eff_seed, salt, a)
-            kb = _sha256_key(eff_seed, salt, b)
-            if ka != kb:
-                return 1 if ka > kb else -1
-            return (a > b) - (a < b)
-
-        loader.sortTestMethodsUsing = _shuffle_cmp
-
-    return eff_mode, eff_seed
-
-
 def _normalize_item_id(raw_id: str) -> str:
     cleaned = raw_id[len("_agy_ordered_"):] if raw_id.startswith("_agy_ordered_") else raw_id
     parts = cleaned.rsplit(".", 2)

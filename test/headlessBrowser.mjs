@@ -55,6 +55,18 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function checkSelectorVisibility(sel, mustBeVisible = true) {
+  const el = document.querySelector(sel);
+  if (!el) return false;
+  if (!mustBeVisible) return true;
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
 export async function waitUntil(fn, { timeoutMs = 8000, pollMs = 30, message = '' } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
@@ -732,24 +744,11 @@ class BrowserPage {
   }
 
   async waitForSelector(selector, { visible = true, timeoutMs = 8000 } = {}) {
-    await this.waitFor(
-      (sel, mustBeVisible) => {
-        const el = document.querySelector(sel);
-        if (!el) return false;
-        if (!mustBeVisible) return true;
-        const style = getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-          return false;
-        }
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      },
-      {
-        args: [selector, visible],
-        timeoutMs,
-        message: `selector ${selector}${visible ? ' (visible)' : ''}`,
-      },
-    );
+    await this.waitFor(checkSelectorVisibility, {
+      args: [selector, visible],
+      timeoutMs,
+      message: `selector ${selector}${visible ? ' (visible)' : ''}`,
+    });
   }
 
   async #resolveActionTarget(selector, { requireEnabled = true, checkHitTest = true } = {}) {
@@ -847,15 +846,6 @@ class BrowserPage {
       type: 'mouseMoved',
       x: pt.x,
       y: pt.y,
-    });
-    await sleep(15);
-  }
-
-  async unhover() {
-    await this.#send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: 1,
-      y: 1,
     });
     await sleep(15);
   }
@@ -1061,16 +1051,7 @@ class BrowserPage {
   }
 
   async isVisible(selector) {
-    return this.evaluate((sel) => {
-      const el = document.querySelector(sel);
-      if (!el) return false;
-      const style = getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-        return false;
-      }
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    }, selector);
+    return this.evaluate(checkSelectorVisibility, selector, true);
   }
 
   async isDisabled(selector) {
@@ -1269,14 +1250,6 @@ class BrowserPage {
         throw new Error(`Missing or invalid X-Sidecar-Token header on ${r.url}.`);
       }
     }
-  }
-
-  resetDiagnostics() {
-    this.consoleErrors.length = 0;
-    this.pageErrors.length = 0;
-    this.networkRequests.length = 0;
-    this.#requestsById.clear();
-    this.#allowedHttpStatuses.length = 0;
   }
 
   async assertClean({ allowStatuses = [], ignoreUrls = [], ignoreFavicon = true, allowModuleScripts = false } = {}) {

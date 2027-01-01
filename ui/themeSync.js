@@ -71,5 +71,3 @@ export function observeThemeScheme(env = globalThis) {
   }
   return null;
 }
-
-export const initThemeSync = observeThemeScheme;

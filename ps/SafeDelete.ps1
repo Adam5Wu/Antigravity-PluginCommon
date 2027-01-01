@@ -12,6 +12,7 @@
 
 Set-StrictMode -Version Latest
 
+# SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]: Mirror of EE/runner/Invoke-ElevatedRunner.ps1 (Remove-DirectoryTreeNoFollow, Test-PathSegmentChainNoReparsePoint). Keep both implementations in sync.
 if (-not ('AntigravityPluginCommon.SafeDeleteNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -712,3 +713,4 @@ function Clear-DirectoryContentsReparseSafe {
     Assert-SafeDeleteTargetPath -Path $Path
     [AntigravityPluginCommon.SafeDeleteNative]::ClearDirectoryContentsReparseSafe($Path, $ExcludeNames, $Retries, $RetryDelayMs)
 }
+# END SYNC-INVARIANT [SYNC-EE-RUNNER-SAFEDELETE]
