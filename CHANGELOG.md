@@ -5,6 +5,7 @@ All notable changes to Antigravity-PluginCommon are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Updated `.agy-confirm-btn` corner cue styling in `ui/components.css` to align resting neutral cues with the button border (`color-mix(in srgb, var(--agy-border) 90%, currentColor)`), nudge the double-stripe geometry inward (`12px` box, `2.8px`/`6px` offsets) for cleaner `6px`-radius rendering, and synchronize `60%` severity-tinted hover border and `::after` cue transitions (`120ms ease` via `background-color` + `mask-image`).
 - Split consumer plugin documentation standards in `DOCS_STYLE.md`, `test/Invoke-RepoEncodingAndDocsCheck.ps1`, `ps/Build-PluginRelease.ps1`, and `test/ReleaseSmokeCheck.ps1`: consumer `README.md` files now enforce a seven-section end-user layout (forbidding `## Testing`), while repo-only `DEVELOPMENT.md` files hold Setup & Dev Registration, Testing (requiring a relative Markdown link to `shared/TESTING_STANDARDS.md`), and Screenshots & Docs Hygiene and are excluded from release archives and installed plugin bundles.
 
 ## [1.0.0] - 2027-01-01

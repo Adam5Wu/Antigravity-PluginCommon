@@ -192,6 +192,42 @@ const browserCases = [
   process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN = 'browser-tok';
 
   const app = new MockSidecarApp();
+  const uiDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
+  const tokensCss = fs.readFileSync(path.join(uiDir, 'themeTokens.css'), 'utf8');
+  const componentsCss = fs.readFileSync(path.join(uiDir, 'components.css'), 'utf8');
+  app.page('/cue', () => new MockResponse(`<!doctype html>
+<html data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <style>
+${tokensCss}
+.neutral-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--agy-border);
+  background: var(--agy-field);
+  color: var(--agy-fg);
+}
+.solid-btn:not(.armed) {
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--agy-danger-solid);
+  background: var(--agy-danger-solid);
+  color: var(--agy-danger-solid-fg);
+  --agy-arm-hover-border: var(--agy-error);
+  --agy-cue-color: color-mix(in srgb, currentColor 68%, transparent);
+  --agy-cue-hover-color: color-mix(in srgb, currentColor 88%, transparent);
+}
+${componentsCss}
+  </style>
+</head>
+<body style="padding:16px;display:flex;gap:8px">
+  <button id="btn-warn" class="neutral-btn agy-confirm-btn" data-arm-tone="warning">Reboot</button>
+  <button id="btn-danger" class="neutral-btn agy-confirm-btn">Stop</button>
+  <button id="btn-disabled" class="neutral-btn agy-confirm-btn" data-arm-tone="warning" disabled>Busy</button>
+  <button id="btn-solid" class="solid-btn agy-confirm-btn">Remove</button>
+</body>
+</html>`, { contentType: 'text/html; charset=utf-8' }));
   app.page('/', () => new MockResponse(`<!doctype html>
 <html>
 <head>
@@ -753,6 +789,72 @@ window.addEventListener('message', (ev) => {
               fs.rmSync(tmpOut, { recursive: true, force: true });
               await shotApp.close();
             }
+          },
+        },
+        {
+          name: 'components.css two-click cue aligns with resting border and syncs 60% hover border/cue transition',
+          fn: async () => {
+            await browser.withPage('confirm-cue-sync', async (page) => {
+              await page.goto(`http://127.0.0.1:${port}/cue?token=browser-tok`);
+              await page.evaluate((palette) => {
+                for (const [k, v] of Object.entries(palette)) {
+                  document.documentElement.style.setProperty(k, v);
+                }
+              }, HOST_THEME_PALETTES.dark);
+              await new Promise((r) => setTimeout(r, 200));
+
+              const readBtn = (sel) => page.evaluate((s) => {
+                const el = document.querySelector(s);
+                const cs = getComputedStyle(el);
+                const af = getComputedStyle(el, '::after');
+                return {
+                  border: cs.borderTopColor,
+                  btnTransition: cs.transitionDuration,
+                  cueBg: af.backgroundColor,
+                  cueMask: af.maskImage || af.webkitMaskImage || '',
+                  cueTransition: af.transitionDuration,
+                  cueWidth: af.width,
+                  cueHeight: af.height,
+                };
+              }, sel);
+
+              const warnRest = await readBtn('#btn-warn');
+              const dangerRest = await readBtn('#btn-danger');
+              const disabledRest = await readBtn('#btn-disabled');
+              assert.equal(warnRest.cueWidth, '12px');
+              assert.equal(warnRest.cueHeight, '12px');
+              assert.match(warnRest.cueMask, /linear-gradient\(225deg/);
+              assert.match(warnRest.cueTransition, /0\.12s/);
+              assert.match(warnRest.btnTransition, /0\.12s/);
+              assert.equal(warnRest.cueBg, dangerRest.cueBg, 'Resting neutral cue must be neutral across tones');
+              assert.equal(disabledRest.cueBg, warnRest.cueBg, 'Disabled neutral cue must match resting neutral tone');
+
+              await page.hover('#btn-warn');
+              await new Promise((r) => setTimeout(r, 220));
+              const warnHover = await readBtn('#btn-warn');
+              assert.notEqual(warnHover.border, warnRest.border, 'Hovering warning button must tint border');
+              assert.equal(warnHover.cueBg, warnHover.border, 'Hovered warning cue must match hovered border 1:1');
+
+              await page.hover('#btn-danger');
+              await new Promise((r) => setTimeout(r, 220));
+              const dangerHover = await readBtn('#btn-danger');
+              assert.notEqual(dangerHover.border, dangerRest.border, 'Hovering danger button must tint border');
+              assert.notEqual(dangerHover.border, warnHover.border, 'Danger and warning hover tints must differ');
+              assert.equal(dangerHover.cueBg, dangerHover.border, 'Hovered danger cue must match hovered border 1:1');
+
+              await page.hover('#btn-disabled');
+              await new Promise((r) => setTimeout(r, 220));
+              const disabledHover = await readBtn('#btn-disabled');
+              assert.equal(disabledHover.border, disabledRest.border, 'Disabled button border must not change on hover');
+              assert.equal(disabledHover.cueBg, disabledRest.cueBg, 'Disabled button cue must not change on hover');
+
+              const solidRest = await readBtn('#btn-solid');
+              await page.hover('#btn-solid');
+              await new Promise((r) => setTimeout(r, 220));
+              const solidHover = await readBtn('#btn-solid');
+              assert.notEqual(solidHover.cueBg, solidRest.cueBg, 'Solid button cue must brighten on hover');
+              assert.notEqual(solidHover.cueBg, solidHover.border, 'Solid button cue must stay contrasting currentColor');
+            });
           },
         },
       ],
