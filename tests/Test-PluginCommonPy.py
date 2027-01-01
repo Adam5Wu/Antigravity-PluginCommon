@@ -26,11 +26,11 @@ from antigravity_common import (  # noqa: E402
     resolve_own_sidecar_data_dir,
     validate_root_subfolder,
 )
+from test_order import main as test_order_main  # noqa: E402
 from test_order import (  # noqa: E402
     order_test_suite,
     resolve_test_order,
 )
-from test_order import main as test_order_main  # noqa: E402
 
 
 class TestDataDirParity(unittest.TestCase):
