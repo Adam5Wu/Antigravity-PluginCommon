@@ -12,6 +12,7 @@ _WIN_RESERVED_RE = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])$", re.IGNOR
 _RESERVED_RAMROOT_DIRS_RE = re.compile(r"^(builds|cache|temp|plugins|tests)$", re.IGNORECASE)
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]$")
 _INVALID_WIN_CHARS_RE = re.compile(r'[\x00-\x1f<>:"|?*]')
+_SIDECAR_DATA_PLUGIN_RE = re.compile(r"(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)", re.IGNORECASE)
 
 
 def _get_env_mapping(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -27,6 +28,17 @@ def get_antigravity_app_data_dir(env: Mapping[str, str] | None = None) -> Path:
     return Path.home() / ".gemini" / "antigravity"
 
 
+def is_foreign_sidecar_data_dir(exe_data_dir: str, plugin_id: str) -> bool:
+    """Return True if exe_data_dir sits under sidecar_data/<other-plugin>."""
+    if not isinstance(exe_data_dir, str) or not exe_data_dir.strip():
+        return False
+    if not isinstance(plugin_id, str) or not plugin_id.strip():
+        return False
+    norm = os.path.abspath(exe_data_dir.strip()).rstrip("\\/")
+    match = _SIDECAR_DATA_PLUGIN_RE.search(norm)
+    return bool(match and match.group(1).lower() != plugin_id.strip().lower())
+
+
 def resolve_own_sidecar_data_dir(
     plugin_id: str,
     sidecar_name: str,
@@ -38,7 +50,7 @@ def resolve_own_sidecar_data_dir(
         raise ValueError("sidecar_name is required.")
     env_map = _get_env_mapping(env)
     exe_data_dir = (env_map.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR") or "").strip()
-    if exe_data_dir:
+    if exe_data_dir and not is_foreign_sidecar_data_dir(exe_data_dir, plugin_id):
         return Path(os.path.abspath(exe_data_dir))
     return (
         get_antigravity_app_data_dir(env=env_map)

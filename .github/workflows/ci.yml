@@ -16,5 +16,5 @@ jobs:
       - name: Verify PluginCommon
         uses: ./.github/actions/verify
         with:
-          check_sloc: 'false'
+          check_sloc: ${{ (github.ref == 'refs/heads/main' || github.base_ref == 'main') && 'true' || 'false' }}
           artifact_name: browser-ui-failure-plugin-common

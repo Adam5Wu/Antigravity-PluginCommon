@@ -1075,7 +1075,7 @@ function Invoke-AgyPluginRegistration {
         $null = Sync-PluginMirror `
             -SourceDir $srcAssetsDir `
             -DestDir $destAssetsDir `
-            -ExcludePatterns @('*.pyc', '*.pyo', '*.png') `
+            -ExcludePatterns @('*.pyc', '*.pyo') `
             -Prune
     }
     elseif (Test-Path -LiteralPath $destAssetsDir) {

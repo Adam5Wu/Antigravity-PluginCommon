@@ -31,7 +31,6 @@ param(
         'tests',
         'scripts',
         'eslint.config.mjs',
-        'assets/*.png',
         '__pycache__',
         '*.pyc',
         '*.pyo',

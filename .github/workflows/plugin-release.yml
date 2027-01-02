@@ -96,6 +96,10 @@ jobs:
               }
             }
           }
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $global:LASTEXITCODE = 0
+          & 'shared\test\Get-ChangelogReleaseNotes.ps1' -ChangelogPath 'CHANGELOG.md' -Version $tagVer -OutputPath $notesPath
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify plugin
         uses: ./shared/.github/actions/plugin-verify
@@ -193,8 +197,9 @@ jobs:
             if ($LASTEXITCODE -eq 0) { $exists = $true }
           } catch { $exists = $false }
 
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           if (-not $exists) {
-            $createArgs = @('release', 'create', $tag) + $assets + @('--verify-tag', '--title', $tag, '--generate-notes')
+            $createArgs = @('release', 'create', $tag) + $assets + @('--verify-tag', '--title', $tag, '--notes-file', $notesPath)
             if ($isPrerelease) {
               $createArgs += '--prerelease'
             }

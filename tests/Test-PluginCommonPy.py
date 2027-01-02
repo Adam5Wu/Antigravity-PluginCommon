@@ -20,6 +20,7 @@ for _p in (str(PY_ROOT), str(TEST_HELPER_ROOT)):
 
 from antigravity_common import (  # noqa: E402
     get_antigravity_app_data_dir,
+    is_foreign_sidecar_data_dir,
     is_windows_reserved_name,
     read_crb_ram_root,
     resolve_crb_data_dir,
@@ -58,6 +59,40 @@ class TestDataDirParity(unittest.TestCase):
                     },
                 ),
                 Path(own_override).resolve(),
+            )
+            # Foreign sidecar_data/<other-plugin> must be ignored; own sidecar_data/<plugin_id> is honored
+            own_sidecar = str(Path(custom_app) / "sidecar_data" / "Sample-Plugin" / "monitor" / "data")
+            foreign_sidecar = str(Path(custom_app) / "sidecar_data" / "other-plugin" / "broker" / "data")
+            self.assertFalse(is_foreign_sidecar_data_dir(own_sidecar, "sample-plugin"))
+            self.assertTrue(is_foreign_sidecar_data_dir(foreign_sidecar, "sample-plugin"))
+            self.assertFalse(is_foreign_sidecar_data_dir(own_override, "sample-plugin"))
+            self.assertFalse(is_foreign_sidecar_data_dir("", "sample-plugin"))
+            self.assertFalse(is_foreign_sidecar_data_dir(foreign_sidecar, ""))
+            self.assertEqual(
+                resolve_own_sidecar_data_dir(
+                    "sample-plugin",
+                    "monitor",
+                    env={
+                        "ANTIGRAVITY_APP_DATA_DIR": custom_app,
+                        "ANTIGRAVITY_EXECUTABLE_DATA_DIR": own_sidecar,
+                    },
+                ),
+                Path(own_sidecar).resolve(),
+            )
+            self.assertEqual(
+                resolve_own_sidecar_data_dir(
+                    "sample-plugin",
+                    "monitor",
+                    env={
+                        "ANTIGRAVITY_APP_DATA_DIR": custom_app,
+                        "ANTIGRAVITY_EXECUTABLE_DATA_DIR": foreign_sidecar,
+                    },
+                ),
+                Path(custom_app).resolve()
+                / "sidecar_data"
+                / "sample-plugin"
+                / "monitor"
+                / "data",
             )
             # resolve_crb_data_dir MUST NOT read ANTIGRAVITY_EXECUTABLE_DATA_DIR
             self.assertEqual(

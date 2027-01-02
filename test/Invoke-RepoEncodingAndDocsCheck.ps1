@@ -39,6 +39,9 @@ param(
     [switch]$CheckRelativeLinksOnly,
 
     [Parameter(Mandatory = $false)]
+    [switch]$ReleaseReady,
+
+    [Parameter(Mandatory = $false)]
     [switch]$Quiet
 )
 
@@ -346,6 +349,47 @@ if (-not $SkipDocsCheck) {
         }
     }
 
+    $validateRelTarget = {
+        param(
+            [string]$DocRel,
+            [string]$DocDir,
+            [string]$RawTarget,
+            [bool]$RequireFile
+        )
+        if ([string]::IsNullOrWhiteSpace($RawTarget)) { return }
+        if ($RawTarget.StartsWith('#') -or $RawTarget -match '^(?:https?|mailto|file|data|sidecar):') { return }
+        $pathOnly = ($RawTarget -split '[?#]', 2)[0]
+        if ([string]::IsNullOrWhiteSpace($pathOnly)) { return }
+        $decoded = $null
+        $resolvedTarget = $null
+        try {
+            $decoded = [System.Uri]::UnescapeDataString($pathOnly) -replace '/', '\'
+            if ([System.IO.Path]::IsPathRooted($decoded)) {
+                $errors.Add("${DocRel}: relative link '$RawTarget' escapes bundle root '$resolvedRoot'")
+                return
+            }
+            $resolvedTarget = [System.IO.Path]::GetFullPath((Join-Path $DocDir $decoded))
+        }
+        catch {
+            $errors.Add("${DocRel}: invalid relative link '$RawTarget' ($($_.Exception.Message))")
+            return
+        }
+        $inRoot = $resolvedTarget.Equals($resolvedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $resolvedTarget.StartsWith($resolvedRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+        if (-not $inRoot) {
+            $errors.Add("${DocRel}: relative link '$RawTarget' escapes bundle root '$resolvedRoot'")
+            return
+        }
+        $exists = if ($RequireFile) {
+            [System.IO.File]::Exists($resolvedTarget)
+        }
+        else {
+            [System.IO.File]::Exists($resolvedTarget) -or [System.IO.Directory]::Exists($resolvedTarget)
+        }
+        if (-not $exists) {
+            $errors.Add("${DocRel}: broken relative link '$RawTarget'")
+        }
+    }
+
     foreach ($mf in $mdFiles) {
         $noCodeBlocks = [regex]::Replace($mf.Text, '```[\s\S]*?```', ' ')
         $noFrontmatter = [regex]::Replace($noCodeBlocks, '\A---[\s\S]*?---\s*', ' ')
@@ -364,8 +408,9 @@ if (-not $SkipDocsCheck) {
                 $errors.Add("$($mf.Rel): contains stale runtime timing claim '$($Matches[0])'")
             }
 
-            $codeSpans = @([regex]::Matches($noFrontmatter, '`[^`]+`'))
-            $plainProse = [regex]::Replace($noFrontmatter, '`[^`]+`', ' word ')
+            $proseOnly = [regex]::Replace($noFrontmatter, '(?m)^[ \t]*\|.*\|[ \t]*\r?$', ' ')
+            $codeSpans = @([regex]::Matches($proseOnly, '`[^`]+`'))
+            $plainProse = [regex]::Replace($proseOnly, '`[^`]+`', ' word ')
             $plainProse = [regex]::Replace($plainProse, '\[([^\]]+)\]\([^)]+\)', '$1')
             $words = @([regex]::Matches($plainProse, '\b[A-Za-z0-9_]+\b'))
             if ($words.Count -ge 40) {
@@ -381,31 +426,26 @@ if (-not $SkipDocsCheck) {
         $mdDir = [System.IO.Path]::GetDirectoryName($mf.FullName)
         foreach ($lm in [regex]::Matches($noInlineCode, '!?\[[^\]]*\]\((?:<([^>\r\n]+)>|([^)\s]+))(?:\s+"[^"]*")?\)')) {
             $rawTarget = if ($lm.Groups[1].Success) { $lm.Groups[1].Value.Trim() } else { $lm.Groups[2].Value.Trim() }
-            if ([string]::IsNullOrWhiteSpace($rawTarget)) { continue }
-            if ($rawTarget.StartsWith('#') -or $rawTarget -match '^(?:https?|mailto|file|data|sidecar):') { continue }
-            $pathOnly = ($rawTarget -split '[?#]', 2)[0]
-            if ([string]::IsNullOrWhiteSpace($pathOnly)) { continue }
-            $decoded = $null
-            $resolvedTarget = $null
-            try {
-                $decoded = [System.Uri]::UnescapeDataString($pathOnly) -replace '/', '\'
-                if ([System.IO.Path]::IsPathRooted($decoded)) {
-                    $errors.Add("$($mf.Rel): relative link '$rawTarget' escapes bundle root '$resolvedRoot'")
-                    continue
+            & $validateRelTarget $mf.Rel $mdDir $rawTarget $false
+        }
+
+        # Verify HTML <img> / <source> src and srcset relative links
+        foreach ($tagMatch in [regex]::Matches($noInlineCode, '(?i)<(?:img|source)\b([^>]*)>')) {
+            $attrsText = $tagMatch.Groups[1].Value
+            foreach ($attrMatch in [regex]::Matches($attrsText, '(?i)\b(src|srcset)\s*=\s*(?:"([^"]*)"|''([^'']*)'')')) {
+                $attrName = $attrMatch.Groups[1].Value.ToLowerInvariant()
+                $attrVal = if ($attrMatch.Groups[2].Success) { $attrMatch.Groups[2].Value } else { $attrMatch.Groups[3].Value }
+                if ($attrName -eq 'srcset') {
+                    foreach ($entry in ($attrVal -split ',')) {
+                        $trimmedEntry = $entry.Trim()
+                        if ([string]::IsNullOrWhiteSpace($trimmedEntry)) { continue }
+                        $urlToken = ($trimmedEntry -split '\s+')[0]
+                        & $validateRelTarget $mf.Rel $mdDir $urlToken $true
+                    }
                 }
-                $resolvedTarget = [System.IO.Path]::GetFullPath((Join-Path $mdDir $decoded))
-            }
-            catch {
-                $errors.Add("$($mf.Rel): invalid relative link '$rawTarget' ($($_.Exception.Message))")
-                continue
-            }
-            $inRoot = $resolvedTarget.Equals($resolvedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or $resolvedTarget.StartsWith($resolvedRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-            if (-not $inRoot) {
-                $errors.Add("$($mf.Rel): relative link '$rawTarget' escapes bundle root '$resolvedRoot'")
-                continue
-            }
-            if (-not ([System.IO.File]::Exists($resolvedTarget) -or [System.IO.Directory]::Exists($resolvedTarget))) {
-                $errors.Add("$($mf.Rel): broken relative link '$rawTarget'")
+                else {
+                    & $validateRelTarget $mf.Rel $mdDir $attrVal.Trim() $true
+                }
             }
         }
     }
@@ -426,7 +466,7 @@ if (-not $SkipDocsCheck) {
                 '## Uninstall',
                 '## License'
             )) {
-                if ($readmeNoCode.IndexOf($sec, [System.StringComparison]::Ordinal) -lt 0) {
+                if (-not [regex]::IsMatch($readmeNoCode, ('(?m)^' + [regex]::Escape($sec) + '[ \t]*\r?$'))) {
                     $errors.Add("README.md missing required section '$sec'")
                 }
             }
@@ -452,6 +492,92 @@ if (-not $SkipDocsCheck) {
             }
             if (-not [regex]::IsMatch($devNoCode, '\[[^\]]+\]\((?:<)?(?:\./)?shared/TESTING_STANDARDS\.md(?:[?#][^)\r\n>]+)?(?:>)?\)')) {
                 $errors.Add("DEVELOPMENT.md must include a relative Markdown link to 'shared/TESTING_STANDARDS.md'")
+            }
+        }
+    }
+
+    $effectiveReleaseReady = $false
+    if (-not $CheckRelativeLinksOnly) {
+        if ($ReleaseReady) {
+            $effectiveReleaseReady = $true
+        }
+        elseif (Test-Path -LiteralPath (Join-Path $resolvedRoot '.git')) {
+            if (($env:GITHUB_BASE_REF -ceq 'main') -or ($env:GITHUB_REF -ceq 'refs/heads/main') -or ($env:GITHUB_REF -match '^refs/tags/v')) {
+                $effectiveReleaseReady = $true
+            }
+            elseif (Get-Command 'git' -ErrorAction SilentlyContinue) {
+                $branch = (& {
+                    $ErrorActionPreference = 'Continue'
+                    git -C $resolvedRoot symbolic-ref --short -q HEAD 2>$null
+                })
+                $global:LASTEXITCODE = 0
+                $branchText = "$branch".Trim()
+                if ($branchText -ceq 'main') {
+                    $effectiveReleaseReady = $true
+                }
+            }
+        }
+    }
+
+    if ($effectiveReleaseReady) {
+        $changelogEntry = $mdFiles | Where-Object { $_.Rel -ieq 'CHANGELOG.md' } | Select-Object -First 1
+        if ($null -eq $changelogEntry) {
+            if (-not [System.IO.File]::Exists((Join-Path $resolvedRoot 'CHANGELOG.md'))) {
+                $errors.Add('Missing CHANGELOG.md')
+            }
+        }
+        else {
+            $clText = $changelogEntry.Text
+            if ($clText -match '(?m)^## \[Unreleased\]') {
+                $errors.Add("CHANGELOG.md must not contain '## [Unreleased]' when release-ready.")
+            }
+            $firstH2 = [regex]::Match($clText, '(?m)^## [^\r\n]*')
+            if (-not $firstH2.Success) {
+                $errors.Add("CHANGELOG.md missing a dated release heading '## [X.Y.Z] - YYYY-MM-DD'.")
+            }
+            elseif ($firstH2.Value -notmatch '^## \[(\d+\.\d+\.\d+(?:-rc\.\d+)?)\]\s+-\s+\d{4}-\d{2}-\d{2}[ \t]*\r?$') {
+                $errors.Add("CHANGELOG.md first release heading '$($firstH2.Value.Trim())' must match '## [X.Y.Z] - YYYY-MM-DD'.")
+            }
+            else {
+                $clVersion = $Matches[1]
+                $afterHeading = $clText.Substring($firstH2.Index + $firstH2.Length)
+                $nextH2 = [regex]::Match($afterHeading, '(?m)^## \[')
+                $rawBody = if ($nextH2.Success) { $afterHeading.Substring(0, $nextH2.Index) } else { $afterHeading }
+                $trimmedBody = ($rawBody -replace '(?m)^[ \t]*---[ \t]*\r?$', '').Trim()
+                if ([string]::IsNullOrWhiteSpace($trimmedBody)) {
+                    $errors.Add("CHANGELOG.md release section '## [$clVersion]' must have a non-empty body.")
+                }
+                if ($hasPluginJson) {
+                    $pjVer = if ($jsonMap['plugin.json'].PSObject.Properties['version']) { [string]$jsonMap['plugin.json'].version } else { '' }
+                    if (-not [string]::IsNullOrWhiteSpace($pjVer) -and $clVersion -cne $pjVer) {
+                        $errors.Add("CHANGELOG.md release version '$clVersion' does not match plugin.json version '$pjVer'.")
+                    }
+                }
+                if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+                    $tagVer = $Matches[1]
+                    if ($clVersion -cne $tagVer) {
+                        $errors.Add("CHANGELOG.md release version '$clVersion' does not match tag version '$tagVer'.")
+                    }
+                }
+            }
+        }
+
+        $workflowsDir = Join-Path $resolvedRoot '.github\workflows'
+        if ([System.IO.Directory]::Exists($workflowsDir)) {
+            foreach ($wf in @(Get-ChildItem -LiteralPath $workflowsDir -Filter '*.yml' -File -ErrorAction SilentlyContinue)) {
+                $wfRel = $wf.FullName.Substring($resolvedRoot.Length).TrimStart('\')
+                try {
+                    $wfText = $utf8Strict.GetString([System.IO.File]::ReadAllBytes($wf.FullName))
+                }
+                catch {
+                    continue
+                }
+                foreach ($wm in [regex]::Matches($wfText, 'Adam5Wu/Antigravity-PluginCommon/\.github/workflows/[^@\s]+@([^\s''"]+)')) {
+                    $wfRef = $wm.Groups[1].Value
+                    if ($wfRef -notmatch '^v\d+\.\d+\.\d+(?:-rc\.\d+)?$') {
+                        $errors.Add("${wfRel}: reusable workflow reference '@$wfRef' must pin a release tag '@vX.Y.Z' when release-ready.")
+                    }
+                }
             }
         }
     }

@@ -66,4 +66,4 @@ jobs:
           eslint_targets: ${{ inputs.eslint_targets }}
           extra_runner_args: ${{ inputs.extra_runner_args }}
           extra_forbidden_doc_tokens: ${{ inputs.extra_forbidden_doc_tokens }}
-          check_sloc: 'false'
+          check_sloc: ${{ (github.ref == 'refs/heads/main' || github.base_ref == 'main') && 'true' || 'false' }}

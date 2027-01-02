@@ -4,6 +4,7 @@ import path from 'node:path';
 
 const RESERVED_WIN_NAMES_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const RESERVED_RAMROOT_DIRS_RE = /^(builds|cache|temp|plugins|tests)$/i;
+const SIDECAR_DATA_PLUGIN_RE = /(?:^|[\\/])sidecar_data[\\/]([^\\/]+)(?:[\\/]|$)/i;
 
 export function getAntigravityAppDataDir({ env = process.env, homeDir = os.homedir() } = {}) {
   const override = typeof env?.ANTIGRAVITY_APP_DATA_DIR === 'string' ? env.ANTIGRAVITY_APP_DATA_DIR.trim() : '';
@@ -11,6 +12,18 @@ export function getAntigravityAppDataDir({ env = process.env, homeDir = os.homed
     return path.resolve(override);
   }
   return path.join(homeDir, '.gemini', 'antigravity');
+}
+
+export function isForeignSidecarDataDir(exeDataDir, pluginId) {
+  if (typeof exeDataDir !== 'string' || !exeDataDir.trim()) {
+    return false;
+  }
+  if (typeof pluginId !== 'string' || !pluginId.trim()) {
+    return false;
+  }
+  const norm = path.resolve(exeDataDir.trim()).replace(/[\\/]+$/, '');
+  const match = SIDECAR_DATA_PLUGIN_RE.exec(norm);
+  return Boolean(match && match[1].toLowerCase() !== pluginId.trim().toLowerCase());
 }
 
 export function resolveOwnSidecarDataDir({ pluginId, sidecarName, env = process.env, homeDir = os.homedir() } = {}) {
@@ -22,7 +35,7 @@ export function resolveOwnSidecarDataDir({ pluginId, sidecarName, env = process.
   }
   const exeDataDir =
     typeof env?.ANTIGRAVITY_EXECUTABLE_DATA_DIR === 'string' ? env.ANTIGRAVITY_EXECUTABLE_DATA_DIR.trim() : '';
-  if (exeDataDir) {
+  if (exeDataDir && !isForeignSidecarDataDir(exeDataDir, pluginId)) {
     return path.resolve(exeDataDir);
   }
   return path.join(

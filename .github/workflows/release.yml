@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Validate tag and CHANGELOG heading
+      - name: Validate tag and extract CHANGELOG release notes
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -24,17 +24,10 @@ jobs:
             throw "Unsupported release tag '$tag'. Expected vX.Y.Z or vX.Y.Z-rc.N."
           }
           $tagVer = $Matches[1]
-          $changelogPath = (Resolve-Path 'CHANGELOG.md').Path
-          $rawBytes = [System.IO.File]::ReadAllBytes($changelogPath)
-          if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
-            throw "CHANGELOG.md must not contain a UTF-8 BOM."
-          }
-          $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-          $text = $utf8Strict.GetString($rawBytes)
-          $headingPattern = '(?m)^## \[' + [regex]::Escape($tagVer) + '\](?:\s+-\s+\d{4}-\d{2}-\d{2})?\r?$'
-          if ($text -notmatch $headingPattern) {
-            throw "CHANGELOG.md does not contain a matching '## [$tagVer]' release heading for tag '$tag'."
-          }
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $global:LASTEXITCODE = 0
+          & 'test\Get-ChangelogReleaseNotes.ps1' -ChangelogPath 'CHANGELOG.md' -Version $tagVer -OutputPath $notesPath
+          if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PluginCommon
         uses: ./.github/actions/verify
@@ -56,8 +49,9 @@ jobs:
             if ($LASTEXITCODE -eq 0) { $exists = $true }
           } catch { $exists = $false }
 
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           if (-not $exists) {
-            $createArgs = @('release', 'create', $tag, '--verify-tag', '--title', $tag, '--generate-notes')
+            $createArgs = @('release', 'create', $tag, '--verify-tag', '--title', $tag, '--notes-file', $notesPath)
             if ($isPrerelease) {
               $createArgs += '--prerelease'
             }

@@ -139,17 +139,16 @@ try {
         $sync = Sync-PluginBundleFiles `
             -SourceRoot $src `
             -DestRoot $dst `
-            -BundleFiles @('plugin.json', 'LICENSE', 'assets\logo.svg', 'sidecars\demo\main.mjs') `
+            -BundleFiles @('plugin.json', 'LICENSE', 'assets\logo.svg', 'assets\screenshot.png', 'sidecars\demo\main.mjs') `
             -CopyMap @{ 'sidecars\demo\shared\js\dataDir.mjs' = 'shared\js\dataDir.mjs' } `
             -MirrorDirs @('docs') `
             -PruneDirs @('assets', 'docs', 'sidecars\demo') `
             -PreserveDestRelPaths @('sidecars\demo\sidecar.json')
-        Assert-True ($sync.CopiedCount -ge 5) 'Expected copied files'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path $dst 'assets\screenshot.png'))) 'Dev screenshot must not be copied'
+        Assert-True ($sync.CopiedCount -ge 6) 'Expected copied files'
+        Assert-True ([System.IO.File]::Exists((Join-Path $dst 'assets\screenshot.png'))) 'Bundled PNG screenshot must be copied'
         $valid = Test-PluginRegisteredLayout `
             -PluginRoot $dst `
-            -RequiredRelPaths @('plugin.json', 'LICENSE', 'assets\logo.svg', 'docs\ARCHITECTURE.md', 'sidecars\demo\main.mjs', 'sidecars\demo\shared\js\dataDir.mjs') `
-            -ForbiddenRelPaths @('assets\screenshot.png') `
+            -RequiredRelPaths @('plugin.json', 'LICENSE', 'assets\logo.svg', 'assets\screenshot.png', 'docs\ARCHITECTURE.md', 'sidecars\demo\main.mjs', 'sidecars\demo\shared\js\dataDir.mjs') `
             -ThrowOnFailure
         Assert-True $valid 'Layout validation passed'
     }
@@ -271,7 +270,7 @@ try {
             Assert-True (-not ($names -contains 'sloc.config.json')) 'sloc.config.json excluded by default'
             Assert-True (-not ($names -contains 'shared/ps/TestRamScratch.ps1')) 'shared/ps/TestRamScratch.ps1 excluded by default'
             Assert-True (-not ($names -contains 'shared/py/antigravity_common/data_dir.py')) 'shared/py/*.py excluded by default'
-            Assert-True (-not ($names -contains 'assets/panel-dark.png')) 'Dev screenshots excluded'
+            Assert-True ($names -contains 'assets/panel-dark.png') 'assets/*.png screenshots bundled in release zip'
             Assert-True (-not ($names -contains 'tests/Test-Demo.ps1')) 'tests/ excluded'
             Assert-True (-not ($names -contains 'shared/.git/HEAD')) 'shared/.git excluded'
             Assert-True (-not ($names -contains 'shared/tests/x.ps1')) 'shared/tests excluded'
@@ -735,6 +734,237 @@ try {
             Assert-True ($caseRes.Output -match $linkFailCase.Pattern) "Expected pattern '$($linkFailCase.Pattern)' for $($linkFailCase.Name), got: $($caseRes.Output)"
             [System.IO.File]::Delete($caseMd)
         }
+    }
+
+    Register-TestCase 'Invoke-RepoEncodingAndDocsCheck.ps1: table exemption, anchored H2, HTML img/srcset, and ReleaseReady gating' {
+        $gateScript = Join-Path $repoRoot 'test\Invoke-RepoEncodingAndDocsCheck.ps1'
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+        $invokeGate = {
+            param([hashtable]$Params)
+            $ps = [System.Management.Automation.PowerShell]::Create()
+            try {
+                $null = $ps.AddScript({
+                    param($PathToRun, $NamedParams)
+                    $global:LASTEXITCODE = 0
+                    & $PathToRun @NamedParams
+                }).AddArgument($gateScript).AddArgument($Params)
+                $out = @($ps.Invoke() | ForEach-Object { $_.ToString() })
+                $errs = @($ps.Streams.Error | ForEach-Object { $_.Exception.Message })
+                $info = @($ps.Streams.Information | ForEach-Object { $_.ToString() })
+                $exitVar = $ps.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
+                $ec = if ($null -ne $exitVar) { [int]$exitVar } else { 0 }
+                if ($errs.Count -gt 0 -and $ec -eq 0) { $ec = 1 }
+                return [pscustomobject]@{
+                    ExitCode = $ec
+                    Output   = (($out + $info + $errs) -join "`n")
+                }
+            }
+            finally {
+                $ps.Dispose()
+            }
+        }
+
+        $docHardeningRepo = Join-Path $tempRoot 'docs_hardening_repo'
+        foreach ($d in @('assets', 'docs', 'shared', '.github\workflows')) {
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $docHardeningRepo $d))
+        }
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'plugin.json'), '{"id":"hardening-demo","version":"1.2.3"}', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'shared\TESTING_STANDARDS.md'), "# Testing`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'assets\ok.png'), 'png', $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'run.ps1'), "Write-Output 'ok'`r`n", $utf8Bom)
+
+        $baseReadme = @(
+            '# Hardening Demo',
+            '',
+            '<picture>',
+            '  <source srcset="assets/ok.png 1x, assets/ok.png 2x">',
+            '  <img src="assets/ok.png" alt="Demo">',
+            '</picture>',
+            '',
+            '## Overview', 'Clean overview text.',
+            '## Quick Start / Install', 'Install steps.',
+            '## Usage', 'Usage text.',
+            '## Configuration / Env Vars', 'Env vars.',
+            '## Troubleshooting', 'Troubleshooting.',
+            '## Uninstall', 'Uninstall.',
+            '## License', 'MIT.'
+        ) -join "`n"
+        $baseDev = @(
+            '# Development',
+            '## Setup & Dev Registration', 'Register locally.',
+            '## Testing', 'See [shared/TESTING_STANDARDS.md](shared/TESTING_STANDARDS.md).',
+            '## Screenshots & Docs Hygiene', 'Keep docs clean.'
+        ) -join "`n"
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'README.md'), "$baseReadme`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'DEVELOPMENT.md'), "$baseDev`n", $utf8NoBom)
+
+        # 1. Markdown table rows with dense backticks pass while >15.0/100 prose still fails
+        $tableDoc = @(
+            '# Table Reference',
+            '',
+            '| Symbol | Purpose |',
+            '| :--- | :--- |',
+            '| `alpha` `beta` `gamma` `delta` `epsilon` | `zeta` `eta` `theta` `iota` `kappa` |',
+            '| `lambda` `mu` `nu` `xi` `omicron` | `pi` `rho` `sigma` `tau` `upsilon` |',
+            '',
+            ('Normal prose words without excessive inline code spans repeated to exceed forty words easily ' * 4)
+        ) -join "`n"
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'docs\TABLE.md'), "$tableDoc`n", $utf8NoBom)
+        $tableOk = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; Quiet = $true }
+        Assert-Equal $tableOk.ExitCode 0 ("Table backticks should be exempt from 15/100 density: $($tableOk.Output)")
+
+        $denseProse = "# Dense`n" + (('`tok` alpha beta gamma ') * 12) + "`n"
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'docs\TABLE.md'), $denseProse, $utf8NoBom)
+        $proseFail = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true }
+        Assert-True ($proseFail.ExitCode -ne 0) 'Dense inline code spans in prose must still fail'
+        Assert-True ($proseFail.Output -match 'inline code span density') 'Expected density failure message'
+        [System.IO.File]::Delete((Join-Path $docHardeningRepo 'docs\TABLE.md'))
+
+        # 2. Anchored README H2 checks: ### Overview or inline "## Overview" does not satisfy ## Overview
+        $badH2Readme = $baseReadme -replace '(?m)^## Overview$', "### Overview`nMentioned `"## Overview`" inline."
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'README.md'), "$badH2Readme`n", $utf8NoBom)
+        $badH2Res = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true }
+        Assert-True ($badH2Res.ExitCode -ne 0) '### Overview / inline "## Overview" must not satisfy ## Overview'
+        Assert-True ($badH2Res.Output -match "README\.md missing required section '## Overview'") 'Expected missing ## Overview'
+
+        # 3. HTML <img> / <source> src and srcset validation in both repo mode and -CheckRelativeLinksOnly
+        $badImgReadme = $baseReadme.Replace('src="assets/ok.png"', 'src="assets/missing-img.png"').Replace('assets/ok.png 2x', 'assets/missing-srcset.png 2x')
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'README.md'), "$badImgReadme`n", $utf8NoBom)
+        $imgRepoFail = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true }
+        Assert-True ($imgRepoFail.ExitCode -ne 0) 'Missing HTML img src / source srcset must fail in repo mode'
+        Assert-True ($imgRepoFail.Output -match 'missing-img\.png') 'Expected missing-img.png error in repo mode'
+        Assert-True ($imgRepoFail.Output -match 'missing-srcset\.png') 'Expected missing-srcset.png error in repo mode'
+
+        $imgRelFail = & $invokeGate @{ RepoRoot = $docHardeningRepo; CheckRelativeLinksOnly = $true }
+        Assert-True ($imgRelFail.ExitCode -ne 0) 'Missing HTML img src / source srcset must fail in -CheckRelativeLinksOnly'
+        Assert-True ($imgRelFail.Output -match 'missing-img\.png') 'Expected missing-img.png error in -CheckRelativeLinksOnly'
+        Assert-True ($imgRelFail.Output -match 'missing-srcset\.png') 'Expected missing-srcset.png error in -CheckRelativeLinksOnly'
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'README.md'), "$baseReadme`n", $utf8NoBom)
+
+        # 4. -ReleaseReady checks: Unreleased, version mismatch, empty release body, @dev workflow pin, and valid release-ready state
+        $wfPath = Join-Path $docHardeningRepo '.github\workflows\ci.yml'
+        [System.IO.File]::WriteAllText($wfPath, "jobs:`n  ci:`n    uses: Adam5Wu/Antigravity-PluginCommon/.github/workflows/plugin-ci.yml@dev`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'CHANGELOG.md'), "# Changelog`n`n## [Unreleased]`n`n### Added`n- Item.`n", $utf8NoBom)
+        $rrFail1 = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; ReleaseReady = $true }
+        Assert-True ($rrFail1.ExitCode -ne 0) '-ReleaseReady must reject ## [Unreleased] and @dev workflow pin'
+        Assert-True ($rrFail1.Output -match 'Unreleased') 'Expected Unreleased error'
+        Assert-True ($rrFail1.Output -match '@dev') 'Expected @dev workflow pin error'
+
+        # 5. Synthetic temp dir without .git does NOT auto-trigger release-readiness even when GITHUB_BASE_REF=main
+        $savedBaseRef = [System.Environment]::GetEnvironmentVariable('GITHUB_BASE_REF', 'Process')
+        try {
+            $env:GITHUB_BASE_REF = 'main'
+            $noGitOk = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; Quiet = $true }
+            Assert-Equal $noGitOk.ExitCode 0 ("Synthetic dir without .git must not auto-trigger release checks: $($noGitOk.Output)")
+        }
+        finally {
+            if ($null -eq $savedBaseRef) { Remove-Item Env:\GITHUB_BASE_REF -ErrorAction SilentlyContinue } else { $env:GITHUB_BASE_REF = $savedBaseRef }
+        }
+
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'CHANGELOG.md'), "# Changelog`n`n## [9.9.9] - 2027-01-02`n", $utf8NoBom)
+        $rrFail2 = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; ReleaseReady = $true }
+        Assert-True ($rrFail2.ExitCode -ne 0) '-ReleaseReady must reject empty release body and version mismatch'
+        Assert-True ($rrFail2.Output -match 'non-empty body') 'Expected empty body error'
+        Assert-True ($rrFail2.Output -match 'does not match plugin\.json version') 'Expected version mismatch error'
+
+        [System.IO.File]::WriteAllText($wfPath, "jobs:`n  ci:`n    uses: Adam5Wu/Antigravity-PluginCommon/.github/workflows/plugin-ci.yml@v1.0.0`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText((Join-Path $docHardeningRepo 'CHANGELOG.md'), "# Changelog`n`n## [1.2.3] - 2027-01-02`n`n### Added`n- Release ready.`n", $utf8NoBom)
+        $rrPass = & $invokeGate @{ RepoRoot = $docHardeningRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; ReleaseReady = $true; Quiet = $true }
+        Assert-Equal $rrPass.ExitCode 0 ("Valid release-ready repo must pass: $($rrPass.Output)")
+
+        # 6. Detached-HEAD .git repo with GITHUB_BASE_REF and GITHUB_REF cleared must pass without InvokeMethodOnNull
+        if ($null -ne (Get-Command 'git' -ErrorAction SilentlyContinue)) {
+            $detachedRepo = Join-Path $tempRoot 'detached_git_docs_repo'
+            foreach ($d in @('assets', 'shared')) {
+                [void][System.IO.Directory]::CreateDirectory((Join-Path $detachedRepo $d))
+            }
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'plugin.json'), '{"id":"detached-demo","version":"1.2.3"}', $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'shared\TESTING_STANDARDS.md'), "# Testing`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'assets\ok.png'), 'png', $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'README.md'), "$baseReadme`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'DEVELOPMENT.md'), "$baseDev`n", $utf8NoBom)
+            [System.IO.File]::WriteAllText((Join-Path $detachedRepo 'CHANGELOG.md'), "# Changelog`n`n## [Unreleased]`n`n### Added`n- Draft.`n", $utf8NoBom)
+
+            foreach ($gitArgs in @(
+                @('-C', $detachedRepo, 'init', '-q'),
+                @('-C', $detachedRepo, 'config', 'user.email', 'test@example.com'),
+                @('-C', $detachedRepo, 'config', 'user.name', 'Test User'),
+                @('-C', $detachedRepo, 'add', '-A'),
+                @('-C', $detachedRepo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'),
+                @('-C', $detachedRepo, 'checkout', '-q', '--detach', 'HEAD')
+            )) {
+                $gRes = Invoke-AgyCapturedProcess -FilePath 'git' -Arguments $gitArgs -TimeoutMs 15000
+                Assert-Equal $gRes.ExitCode 0 ("git $($gitArgs -join ' ') failed: $($gRes.Stderr)")
+            }
+
+            $savedBaseRef2 = [System.Environment]::GetEnvironmentVariable('GITHUB_BASE_REF', 'Process')
+            $savedRef2 = [System.Environment]::GetEnvironmentVariable('GITHUB_REF', 'Process')
+            try {
+                Remove-Item Env:\GITHUB_BASE_REF -ErrorAction SilentlyContinue
+                Remove-Item Env:\GITHUB_REF -ErrorAction SilentlyContinue
+                $detRes = & $invokeGate @{ RepoRoot = $detachedRepo; SkipNodeCheck = $true; SkipPythonCheck = $true; Quiet = $true }
+                Assert-Equal $detRes.ExitCode 0 ("Detached-HEAD repo with unset CI refs must pass without InvokeMethodOnNull: $($detRes.Output)")
+            }
+            finally {
+                if ($null -eq $savedBaseRef2) { Remove-Item Env:\GITHUB_BASE_REF -ErrorAction SilentlyContinue } else { $env:GITHUB_BASE_REF = $savedBaseRef2 }
+                if ($null -eq $savedRef2) { Remove-Item Env:\GITHUB_REF -ErrorAction SilentlyContinue } else { $env:GITHUB_REF = $savedRef2 }
+            }
+        }
+    }
+
+    Register-TestCase 'Get-ChangelogReleaseNotes.ps1: extracts release section, strips ---, rejects Unreleased/BOM/missing/empty' {
+        $notesScript = Join-Path $repoRoot 'test\Get-ChangelogReleaseNotes.ps1'
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $clDir = Join-Path $tempRoot 'changelog_notes_probe'
+        [void][System.IO.Directory]::CreateDirectory($clDir)
+        $clPath = Join-Path $clDir 'CHANGELOG.md'
+        $outNotesPath = Join-Path $clDir 'nested\out\release-notes.md'
+
+        $validCl = @(
+            '# Changelog',
+            '',
+            '## [1.2.3] - 2027-01-02',
+            '',
+            '### Added',
+            '- Shipped release notes.',
+            '',
+            '---',
+            '',
+            '## [1.2.2] - 2027-01-01',
+            '',
+            '### Fixed',
+            '- Older fix.'
+        ) -join "`n"
+        [System.IO.File]::WriteAllText($clPath, "$validCl`n", $utf8NoBom)
+
+        & $notesScript -ChangelogPath $clPath -Version '1.2.3' -OutputPath $outNotesPath
+        Assert-True ([System.IO.File]::Exists($outNotesPath)) 'Release notes output file created with parent dirs'
+        $outBytes = [System.IO.File]::ReadAllBytes($outNotesPath)
+        Assert-True (-not ($outBytes.Length -ge 3 -and $outBytes[0] -eq 0xEF -and $outBytes[1] -eq 0xBB -and $outBytes[2] -eq 0xBF)) 'Output notes written without UTF-8 BOM'
+        $outText = $utf8NoBom.GetString($outBytes)
+        Assert-True ($outText -match '### Added') 'Extracted notes include heading'
+        Assert-True ($outText -match 'Shipped release notes\.') 'Extracted notes include body'
+        Assert-True ($outText -notmatch '---') 'Trailing --- separator stripped'
+        Assert-True ($outText -notmatch 'Older fix') 'Subsequent release section excluded'
+
+        # Reject [Unreleased]
+        [System.IO.File]::WriteAllText($clPath, "# Changelog`n`n## [Unreleased]`n`n## [1.2.3] - 2027-01-02`n- Item.`n", $utf8NoBom)
+        Assert-Throws { & $notesScript -ChangelogPath $clPath -Version '1.2.3' -OutputPath $outNotesPath } 'Unreleased' 'Rejects CHANGELOG containing ## [Unreleased]'
+
+        # Reject missing version
+        [System.IO.File]::WriteAllText($clPath, "# Changelog`n`n## [1.2.2] - 2027-01-01`n- Older.`n", $utf8NoBom)
+        Assert-Throws { & $notesScript -ChangelogPath $clPath -Version '1.2.3' -OutputPath $outNotesPath } 'does not contain' 'Rejects missing version heading'
+
+        # Reject empty section
+        [System.IO.File]::WriteAllText($clPath, "# Changelog`n`n## [1.2.3] - 2027-01-02`n`n---`n`n## [1.2.2] - 2027-01-01`n- Older.`n", $utf8NoBom)
+        Assert-Throws { & $notesScript -ChangelogPath $clPath -Version '1.2.3' -OutputPath $outNotesPath } 'no release notes body' 'Rejects empty release section'
+
+        # Reject UTF-8 BOM on CHANGELOG.md
+        [System.IO.File]::WriteAllText($clPath, "# Changelog`n`n## [1.2.3] - 2027-01-02`n- Item.`n", $utf8Bom)
+        Assert-Throws { & $notesScript -ChangelogPath $clPath -Version '1.2.3' -OutputPath $outNotesPath } 'UTF-8 BOM' 'Rejects CHANGELOG.md with UTF-8 BOM'
     }
 
     Register-TestCase 'Invoke-PluginLint.ps1 & TestRunnerCore.ps1: lint driver and PASS/FAIL/SKIP suite matrix' {
@@ -1299,16 +1529,19 @@ try {
             [System.IO.File]::WriteAllText((Join-Path $regSrc $rel), '// shared', $utf8NoBom)
         }
 
-        # 1. Copy mode without -ExtraSharedPs: excludes assets/*.png, docs/*.txt, Mirror-PluginFiles.ps1, and unrequested PsPrimitives.ps1
+        # 1. Copy mode without -ExtraSharedPs: includes assets/*.png, prunes stale assets/*.png, excludes docs/*.txt, Mirror-PluginFiles.ps1, and unrequested PsPrimitives.ps1
         $regCopyDst = Join-Path $tempRoot 'reg_copy_dst'
+        [void][System.IO.Directory]::CreateDirectory((Join-Path $regCopyDst 'assets'))
+        [System.IO.File]::WriteAllText((Join-Path $regCopyDst 'assets\stale-orphan.png'), 'stale', $utf8NoBom)
         Invoke-AgyPluginRegistration `
             -SourceRoot $regSrc `
             -PluginRoot $regCopyDst `
             -PluginId 'reg-demo' `
             -SidecarManifestRelPath 'sidecars\demo\sidecar.json' `
             -SidecarEntryRelPath 'sidecars\demo\main.mjs' `
-            -RequiredRelPaths @('plugin.json', 'assets\logo.svg', 'docs\GUIDE.md', 'docs\sub\schema.json', 'tools\helper.ps1', 'sidecars\demo\main.mjs', 'shared\ui\components.css') `
-            -ForbiddenRelPaths @('assets\panel-dark.png', 'docs\ignored.txt', 'tools\__pycache__', 'shared\ps\Mirror-PluginFiles.ps1', 'shared\ps\PsPrimitives.ps1')
+            -Force `
+            -RequiredRelPaths @('plugin.json', 'assets\logo.svg', 'assets\panel-dark.png', 'docs\GUIDE.md', 'docs\sub\schema.json', 'tools\helper.ps1', 'sidecars\demo\main.mjs', 'shared\ui\components.css') `
+            -ForbiddenRelPaths @('assets\stale-orphan.png', 'docs\ignored.txt', 'tools\__pycache__', 'shared\ps\Mirror-PluginFiles.ps1', 'shared\ps\PsPrimitives.ps1')
 
         $copyManifest = ([System.IO.File]::ReadAllText((Join-Path $regCopyDst 'sidecars\demo\sidecar.json'), $utf8NoBom)) | ConvertFrom-Json
         Assert-Equal $copyManifest.args[0] 'main.mjs' 'Copy mode sets relative sidecar entrypoint arg'

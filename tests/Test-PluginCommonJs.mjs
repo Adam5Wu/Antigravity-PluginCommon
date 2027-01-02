@@ -26,6 +26,7 @@ import {
   getAntigravityAppDataDir,
   getCachedUserSid,
   hardenDataDirAcls,
+  isForeignSidecarDataDir,
   isWindowsReservedName,
   resolveCrbDataDir,
   resolveOwnSidecarDataDir,
@@ -286,6 +287,34 @@ const jsUnitCases = [
       homeDir,
     }),
     path.resolve(ownOverride)
+  );
+
+  // Foreign sidecar_data/<other-plugin> must be ignored, while own sidecar_data/<pluginId> is honored
+  const ownSidecarOverride = path.join(customApp, 'sidecar_data', 'Sample-Plugin', 'monitor', 'data');
+  const foreignSidecarOverride = path.join(customApp, 'sidecar_data', 'other-plugin', 'broker', 'data');
+  assert.equal(isForeignSidecarDataDir(ownSidecarOverride, 'sample-plugin'), false);
+  assert.equal(isForeignSidecarDataDir(foreignSidecarOverride, 'sample-plugin'), true);
+  assert.equal(isForeignSidecarDataDir(ownOverride, 'sample-plugin'), false);
+  assert.equal(isForeignSidecarDataDir('', 'sample-plugin'), false);
+  assert.equal(isForeignSidecarDataDir(null, 'sample-plugin'), false);
+  assert.equal(isForeignSidecarDataDir(foreignSidecarOverride, ''), false);
+  assert.equal(
+    resolveOwnSidecarDataDir({
+      pluginId: 'sample-plugin',
+      sidecarName: 'monitor',
+      env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: ownSidecarOverride, ANTIGRAVITY_APP_DATA_DIR: customApp },
+      homeDir,
+    }),
+    path.resolve(ownSidecarOverride)
+  );
+  assert.equal(
+    resolveOwnSidecarDataDir({
+      pluginId: 'sample-plugin',
+      sidecarName: 'monitor',
+      env: { ANTIGRAVITY_EXECUTABLE_DATA_DIR: foreignSidecarOverride, ANTIGRAVITY_APP_DATA_DIR: customApp },
+      homeDir,
+    }),
+    path.join(path.resolve(customApp), 'sidecar_data', 'sample-plugin', 'monitor', 'data')
   );
 
   // resolveCrbDataDir must NEVER read ANTIGRAVITY_EXECUTABLE_DATA_DIR

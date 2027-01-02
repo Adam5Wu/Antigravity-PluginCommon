@@ -2,6 +2,7 @@
 
 from .data_dir import (
     get_antigravity_app_data_dir,
+    is_foreign_sidecar_data_dir,
     is_windows_reserved_name,
     read_crb_ram_root,
     resolve_crb_data_dir,
@@ -11,6 +12,7 @@ from .data_dir import (
 
 __all__ = [
     "get_antigravity_app_data_dir",
+    "is_foreign_sidecar_data_dir",
     "is_windows_reserved_name",
     "read_crb_ram_root",
     "resolve_crb_data_dir",

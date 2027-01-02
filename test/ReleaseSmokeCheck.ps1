@@ -140,9 +140,7 @@ function Invoke-PluginReleaseSmokeCheck {
         'SLoC.md',
         'sloc.config.json',
         'tests',
-        'scripts',
-        'assets\panel-dark.png',
-        'assets\panel-light.png'
+        'scripts'
     )
     foreach ($fp in ($defaultForbiddenUnpacked + @($ForbiddenUnpackedRelPaths))) {
         if ([string]::IsNullOrWhiteSpace($fp)) { continue }
@@ -167,8 +165,6 @@ function Invoke-PluginReleaseSmokeCheck {
 
     $null = & (Join-Path $unpackedDir 'Register-Plugin.ps1') -PluginRoot $installedDir 6>$null
     $defaultForbiddenInstalled = @(
-        'assets\panel-dark.png',
-        'assets\panel-light.png',
         'scripts',
         'SLoC.md',
         'sloc.config.json',
