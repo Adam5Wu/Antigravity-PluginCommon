@@ -19,58 +19,13 @@ if ((-not (Get-Command 'Get-AgyProcessLiveness' -ErrorAction SilentlyContinue)) 
 }
 
 $script:PsPrimitivesPath = Join-Path $PSScriptRoot 'PsPrimitives.ps1'
-if ((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -and [System.IO.File]::Exists($script:PsPrimitivesPath)) {
+if (((-not (Get-Command 'Get-AgyPropertyValue' -ErrorAction SilentlyContinue)) -or (-not (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))) -and [System.IO.File]::Exists($script:PsPrimitivesPath)) {
     . $script:PsPrimitivesPath
 }
 
 $script:VmMemoryWarmupPath = Join-Path $PSScriptRoot 'VmMemoryWarmup.ps1'
 if ((-not (Test-Path -LiteralPath 'Function:\local:Invoke-VmMemoryWarmup')) -and [System.IO.File]::Exists($script:VmMemoryWarmupPath)) {
     . $script:VmMemoryWarmupPath
-}
-
-function Test-AgyWindowsReservedName {
-    [CmdletBinding()]
-    param(
-        [AllowNull()][AllowEmptyString()][string]$Name
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Name)) {
-        return $false
-    }
-    $stem = ($Name.Trim().Split('.', 2))[0]
-    return ($stem -imatch '^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$')
-}
-
-function Get-AgyTestSanitizedUserKey {
-    [CmdletBinding()]
-    param(
-        [AllowEmptyString()][AllowNull()][string]$Username = '',
-        [AllowEmptyString()][AllowNull()][string]$UserSid = ''
-    )
-
-    $effectiveUser = if ([string]::IsNullOrWhiteSpace($Username)) { [Environment]::UserName } else { $Username }
-    $rawUser = if ($null -eq $effectiveUser) { '' } else { $effectiveUser.Trim().ToLowerInvariant() }
-    $safeUser = [regex]::Replace($rawUser, '[^a-z0-9._-]+', '_')
-    $safeUser = [regex]::Replace($safeUser, '^[._]+|[._]+$', '')
-    if ([string]::IsNullOrWhiteSpace($safeUser) -or ($safeUser -match '^\.+$')) {
-        $safeUser = 'user'
-    }
-    if (Test-AgyWindowsReservedName -Name $safeUser) {
-        $safeUser = "u_$safeUser"
-    }
-
-    $effectiveSid = $UserSid
-    if (-not $PSBoundParameters.ContainsKey('UserSid')) {
-        try {
-            $effectiveSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        }
-        catch {
-            $effectiveSid = ''
-        }
-    }
-    $sidStr = if ($null -eq $effectiveSid) { '' } else { $effectiveSid.Trim() }
-    $rid = if ($sidStr -match '-(\d+)$') { $Matches[1] } else { '0' }
-    return "${safeUser}_${rid}"
 }
 
 function Get-AgyTestUserTestsDir {

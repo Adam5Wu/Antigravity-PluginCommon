@@ -194,6 +194,7 @@ try {
     }
 
     Register-TestCase 'VmMemoryWarmup: Wait-VmSiblingMemorySurge continues into ramp loop when < TargetMB, and neededBytes overshoot cap' {
+        Initialize-AgyVmMemoryType
         $liveMs = [AgyNativeMem]::GetMemStatus()
         $liveFreeCommitMB = [int64][math]::Floor($liveMs.ullAvailPageFile / 1MB)
         $liveFreePhysMB = [int64][math]::Floor($liveMs.ullAvailPhys / 1MB)

@@ -6,8 +6,12 @@
 
 Set-StrictMode -Version Latest
 
-if (-not ([System.Management.Automation.PSTypeName]'AgyNativeMem').Type) {
-    Add-Type -TypeDefinition @'
+function Initialize-AgyVmMemoryType {
+    [CmdletBinding()]
+    param()
+
+    if (-not ([System.Management.Automation.PSTypeName]'AgyNativeMem').Type) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -46,6 +50,7 @@ public static class AgyNativeMem {
     }
 }
 '@
+    }
 }
 
 function Invoke-WithAgyVmWarmupMutex {
@@ -121,6 +126,7 @@ function Get-VmMemorySnapshot {
     [CmdletBinding()]
     param()
 
+    Initialize-AgyVmMemoryType
     $ms = [AgyNativeMem]::GetMemStatus()
     [int64]$freeCommitMB = [int64][math]::Floor([double]$ms.ullAvailPageFile / 1MB)
     [int64]$freePhysMB = [int64][math]::Floor([double]$ms.ullAvailPhys / 1MB)
@@ -166,6 +172,7 @@ function Wait-VmSiblingMemorySurge {
         [object]$InitialStatus
     )
 
+    Initialize-AgyVmMemoryType
     $used1 = [int64]$InitialStatus.ullTotalPageFile - [int64]$InitialStatus.ullAvailPageFile
     Start-Sleep -Milliseconds 200
     $ms1 = [AgyNativeMem]::GetMemStatus()
@@ -253,6 +260,7 @@ function Invoke-VmMemoryRampLoop {
         [switch]$Quiet
     )
 
+    Initialize-AgyVmMemoryType
     $ms0 = [AgyNativeMem]::GetMemStatus()
     $reFreeCommitMB = [int64][math]::Floor([double]$ms0.ullAvailPageFile / 1MB)
     $reFreePhysMB = [int64][math]::Floor([double]$ms0.ullAvailPhys / 1MB)
@@ -446,6 +454,7 @@ function Invoke-VmMemoryWarmup {
         [Nullable[int64]]$OverrideMaxMemMB = $null
     )
 
+    Initialize-AgyVmMemoryType
     $snap = Get-VmMemorySnapshot
     [int64]$freeCommitMB = $snap.FreeCommitMB
     [int64]$totalPhysMB = $snap.TotalPhysMB

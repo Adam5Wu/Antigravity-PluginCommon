@@ -1349,6 +1349,99 @@ try {
         Assert-Equal $linkManifest.args[0] (($regSrc -replace '\\', '/') + '/sidecars/demo/main.mjs') 'LinkSource writes forward-slash source entrypoint'
     }
 
+    Register-TestCase 'P1-2a: TestRamScratch dot-source loads zero Add-Type assemblies and PsPrimitives provides user-key helpers standalone' {
+        $psExe = Join-Path $PSHOME 'powershell.exe'
+        $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+        $scratchPs = Join-Path $repoRoot 'ps\TestRamScratch.ps1'
+        $primPs = Join-Path $repoRoot 'ps\PsPrimitives.ps1'
+
+        # 1. Clean child process dot-sourcing TestRamScratch.ps1 must not trigger Add-Type
+        $probeScratchScript = Join-Path $tempRoot 'probe_lazy_addtype.ps1'
+        $probeScratchBody = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+. '$($scratchPs.Replace("'", "''"))'
+`$safeDeleteBeforeRefusal = (`$null -ne ('AntigravityPluginCommon.SafeDeleteNative' -as [type]))
+`$procLoaded = (`$null -ne ([System.Management.Automation.PSTypeName]'AgyNativeProc').Type)
+`$memLoaded = (`$null -ne ([System.Management.Automation.PSTypeName]'AgyNativeMem').Type)
+`$refusedRoot = `$false
+try {
+    Remove-DirectoryReparseSafe -Path 'C:\'
+}
+catch {
+    `$refusedRoot = `$true
+}
+`$safeDeleteAfterRefusal = (`$null -ne ('AntigravityPluginCommon.SafeDeleteNative' -as [type]))
+[pscustomobject]@{
+    SafeDeleteBeforeRefusal = `$safeDeleteBeforeRefusal
+    SafeDeleteAfterRefusal  = `$safeDeleteAfterRefusal
+    RefusedRoot             = `$refusedRoot
+    ProcLoaded              = `$procLoaded
+    MemLoaded               = `$memLoaded
+    HasSanitizedUserKey     = (`$null -ne (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))
+    HasReservedName         = (`$null -ne (Get-Command 'Test-AgyWindowsReservedName' -ErrorAction SilentlyContinue))
+} | ConvertTo-Json -Compress
+"@
+        [System.IO.File]::WriteAllText($probeScratchScript, $probeScratchBody, $utf8Bom)
+        $scratchRes = Invoke-AgyCapturedProcess -FilePath $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probeScratchScript)
+        Assert-Equal $scratchRes.ExitCode 0 ("Clean child TestRamScratch probe failed: $($scratchRes.Stderr)")
+        $scratchJson = $scratchRes.Stdout.Trim() | ConvertFrom-Json
+        Assert-True (-not [bool]$scratchJson.SafeDeleteBeforeRefusal) 'AntigravityPluginCommon.SafeDeleteNative must not be loaded at TestRamScratch dot-source time'
+        Assert-True ([bool]$scratchJson.RefusedRoot) 'Remove-DirectoryReparseSafe must still refuse C:\'
+        Assert-True (-not [bool]$scratchJson.SafeDeleteAfterRefusal) 'AntigravityPluginCommon.SafeDeleteNative must not be loaded when Assert-SafeDeleteTargetPath rejects path'
+        Assert-True (-not [bool]$scratchJson.ProcLoaded) 'AgyNativeProc must not be loaded at TestRamScratch dot-source time'
+        Assert-True (-not [bool]$scratchJson.MemLoaded) 'AgyNativeMem must not be loaded at TestRamScratch dot-source time'
+        Assert-True ([bool]$scratchJson.HasSanitizedUserKey) 'Get-AgyTestSanitizedUserKey available after dot-sourcing TestRamScratch.ps1'
+        Assert-True ([bool]$scratchJson.HasReservedName) 'Test-AgyWindowsReservedName available after dot-sourcing TestRamScratch.ps1'
+
+        # 2. Clean child process dot-sourcing PsPrimitives.ps1 standalone provides both relocated helpers
+        $probePrimScript = Join-Path $tempRoot 'probe_ps_primitives_standalone.ps1'
+        $probePrimBody = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+. '$($primPs.Replace("'", "''"))'
+[pscustomobject]@{
+    HasSanitizedUserKey = (`$null -ne (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))
+    HasReservedName     = (`$null -ne (Get-Command 'Test-AgyWindowsReservedName' -ErrorAction SilentlyContinue))
+    ReservedCon         = (Test-AgyWindowsReservedName -Name 'CON')
+    ReservedConExt      = (Test-AgyWindowsReservedName -Name 'con.txt')
+    ReservedNormal      = (Test-AgyWindowsReservedName -Name 'normal')
+    UserKeyCon          = (Get-AgyTestSanitizedUserKey -Username 'CON' -UserSid 'S-1-5-21-1-2-3-1001')
+    UserKeyNormal       = (Get-AgyTestSanitizedUserKey -Username 'Alice' -UserSid 'S-1-5-21-1-2-3-1002')
+} | ConvertTo-Json -Compress
+"@
+        [System.IO.File]::WriteAllText($probePrimScript, $probePrimBody, $utf8Bom)
+        $primRes = Invoke-AgyCapturedProcess -FilePath $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probePrimScript)
+        Assert-Equal $primRes.ExitCode 0 ("Clean child PsPrimitives standalone probe failed: $($primRes.Stderr)")
+        $primJson = $primRes.Stdout.Trim() | ConvertFrom-Json
+        Assert-True ([bool]$primJson.HasSanitizedUserKey) 'PsPrimitives.ps1 standalone defines Get-AgyTestSanitizedUserKey'
+        Assert-True ([bool]$primJson.HasReservedName) 'PsPrimitives.ps1 standalone defines Test-AgyWindowsReservedName'
+        Assert-True ([bool]$primJson.ReservedCon) 'Test-AgyWindowsReservedName recognizes CON'
+        Assert-True ([bool]$primJson.ReservedConExt) 'Test-AgyWindowsReservedName recognizes con.txt'
+        Assert-True (-not [bool]$primJson.ReservedNormal) 'Test-AgyWindowsReservedName returns false for normal name'
+        Assert-Equal $primJson.UserKeyCon 'u_con_1001' 'Get-AgyTestSanitizedUserKey prefixes reserved username'
+        Assert-Equal $primJson.UserKeyNormal 'alice_1002' 'Get-AgyTestSanitizedUserKey sanitizes username and appends RID'
+
+        # 3. Mixed-version skew guard: pre-existing Get-AgyPropertyValue without Get-AgyTestSanitizedUserKey still loads PsPrimitives.ps1
+        $probeSkewScript = Join-Path $tempRoot 'probe_ps_primitives_skew.ps1'
+        $probeSkewBody = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+function Get-AgyPropertyValue { param(`$Object, `$Name, `$Default = `$null, [switch]`$TrimString) return `$Default }
+. '$($scratchPs.Replace("'", "''"))'
+[pscustomobject]@{
+    HasSanitizedUserKey = (`$null -ne (Get-Command 'Get-AgyTestSanitizedUserKey' -ErrorAction SilentlyContinue))
+    HasReservedName     = (`$null -ne (Get-Command 'Test-AgyWindowsReservedName' -ErrorAction SilentlyContinue))
+} | ConvertTo-Json -Compress
+"@
+        [System.IO.File]::WriteAllText($probeSkewScript, $probeSkewBody, $utf8Bom)
+        $skewRes = Invoke-AgyCapturedProcess -FilePath $psExe -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probeSkewScript)
+        Assert-Equal $skewRes.ExitCode 0 ("Clean child mixed-version skew probe failed: $($skewRes.Stderr)")
+        $skewJson = $skewRes.Stdout.Trim() | ConvertFrom-Json
+        Assert-True ([bool]$skewJson.HasSanitizedUserKey) 'Mixed-version guard loads PsPrimitives.ps1 when Get-AgyTestSanitizedUserKey is missing'
+        Assert-True ([bool]$skewJson.HasReservedName) 'Mixed-version guard provides Test-AgyWindowsReservedName'
+    }
+
     Invoke-RegisteredTestCases -Salt 'Test-PluginCommon'
 }
 finally {

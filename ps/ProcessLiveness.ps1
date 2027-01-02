@@ -6,8 +6,12 @@
 
 Set-StrictMode -Version Latest
 
-if (-not ([System.Management.Automation.PSTypeName]'AgyNativeProc').Type) {
-    Add-Type -TypeDefinition @'
+function Initialize-AgyProcessLivenessType {
+    [CmdletBinding()]
+    param()
+
+    if (-not ([System.Management.Automation.PSTypeName]'AgyNativeProc').Type) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -131,6 +135,7 @@ public static class AgyNativeProc {
     }
 }
 '@
+    }
 }
 
 function Get-AgyProcessLiveness {
@@ -140,5 +145,6 @@ function Get-AgyProcessLiveness {
         [int]$ProcessId
     )
 
+    Initialize-AgyProcessLivenessType
     return [AgyNativeProc]::QueryProcess($ProcessId)
 }

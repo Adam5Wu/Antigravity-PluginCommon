@@ -142,6 +142,10 @@ export function sanitizeCrbUserKey(username, userSid = '') {
 
 let cachedUserSid = null;
 
+export function getCachedUserSid() {
+  return cachedUserSid || '';
+}
+
 function resolveUserSidStrict(execFileImpl, timeoutMs) {
   return new Promise((resolve, reject) => {
     execFileImpl(

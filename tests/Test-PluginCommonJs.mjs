@@ -24,6 +24,7 @@ import {
 } from '../js/sidecarBootstrap.mjs';
 import {
   getAntigravityAppDataDir,
+  getCachedUserSid,
   hardenDataDirAcls,
   isWindowsReservedName,
   resolveCrbDataDir,
@@ -2610,6 +2611,48 @@ const jsUnitCases = [
           }),
         /icacls\.exe ACL hardening failed/
       );
+    },
+  },
+  {
+    name: 'dataDir: getCachedUserSid returns empty initially, ignores mock execFileImpl, and returns cached SID after real resolution',
+    fn: async () => {
+      assert.equal(getCachedUserSid(), '');
+
+      // Mock execFileImpl must not populate cachedUserSid
+      await hardenDataDirAcls('C:\\TestData\\MockDir', {
+        execFileImpl: (cmd, _args, _opts, cb) => {
+          if (cmd === 'whoami.exe') {
+            cb(null, '"MYPC\\mockuser","S-1-5-21-999-888-1001"\r\n', '');
+            return;
+          }
+          cb(null, 'processed 1 files', '');
+        },
+      });
+      assert.equal(getCachedUserSid(), '');
+
+      // Real hardenDataDirAcls populates cachedUserSid and getCachedUserSid returns it synchronously
+      const tmpAclDir = makeTempDir('pc_sid_cache_');
+      try {
+        await hardenDataDirAcls(tmpAclDir);
+        const sid = getCachedUserSid();
+        assert.equal(typeof sid, 'string');
+        assert.match(sid, /^S-1-[0-9-]+$/);
+        assert.equal(getCachedUserSid(), sid);
+
+        // Subsequent mock call still does not overwrite cachedUserSid
+        await hardenDataDirAcls('C:\\TestData\\MockDir2', {
+          execFileImpl: (cmd, _args, _opts, cb) => {
+            if (cmd === 'whoami.exe') {
+              cb(null, '"MYPC\\other","S-1-5-21-111-222-1002"\r\n', '');
+              return;
+            }
+            cb(null, 'processed 1 files', '');
+          },
+        });
+        assert.equal(getCachedUserSid(), sid);
+      } finally {
+        deleteDirectorySafeSync(tmpAclDir);
+      }
     },
   },
   {
